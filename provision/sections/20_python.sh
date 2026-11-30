@@ -26,6 +26,7 @@ if [ ! -d /home/vagrant/.pyenv ]; then
   sudo -u vagrant bash -c "curl -fsSL https://pyenv.run | bash"
 fi
 
+if ! grep -q '# init pyenv' /home/vagrant/.bashrc; then
 cat <<'EOF' >>/home/vagrant/.bashrc
 
 # init pyenv
@@ -36,6 +37,4 @@ if command -v pyenv >/dev/null 2>&1; then
   eval "$(pyenv init -)" 2>/dev/null
 fi
 EOF
-
-cat <<'EOF' >>/home/vagrant/.bashrc
-
+fi

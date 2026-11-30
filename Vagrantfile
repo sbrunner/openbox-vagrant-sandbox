@@ -120,12 +120,14 @@ Vagrant.configure("2") do |config|
       target = Shellwords.escape(mount[:target])
       target_dir = Shellwords.escape(File.dirname(mount[:target]))
 
+      commands << "echo #{target}"
       commands << "mkdir -p #{target_dir}"
       commands << "rm -rf #{target}"
       commands << "ln -s #{source} #{target}"
     end
 
     config.vm.provision "shell",
+                        name: "Mount host files",
                         inline: commands.join("\n"),
                         privileged: true,
                         run: "always"
@@ -134,13 +136,16 @@ Vagrant.configure("2") do |config|
   config.vm.synced_folder File.expand_path("provision", __dir__), "/opt/provision",
                           type: "virtualbox",
                           mount_options: ["ro", "dmode=755", "fmode=644"]
+
   config.vm.provision "shell",
+                      name: "Bootstrap",
                       inline: "set -eu; test -f /opt/provision/bootstrap.sh || (echo '/opt/provision/bootstrap.sh not found' >&2; ls -la /opt >&2 || true; exit 1); bash /opt/provision/bootstrap.sh",
                       privileged: true,
                       env: {
                         "PROVISION_SECTIONS" => normalized_sections.join(",")
                       }
   config.vm.provision "shell",
+                      name: "User Mapping",
                       path: "provision/user_mapping.sh",
                       privileged: true,
                       reboot: true,

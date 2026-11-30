@@ -16,6 +16,7 @@ echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubc
 apt-get update
 apt-get install -y --no-install-recommends gh
 
+if ! grep -q '# init gh' /home/vagrant/.bashrc; then
 cat <<'EOF' >>/home/vagrant/.bashrc
 
 # init gh
@@ -23,3 +24,4 @@ if command -v gh >/dev/null 2>&1; then
   eval "$(gh completion -s bash)"
 fi
 EOF
+fi
