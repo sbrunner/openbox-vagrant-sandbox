@@ -8,7 +8,7 @@ if [ ! -f /etc/apt/keyrings/nodesource.gpg ]; then
 fi
 
 echo \
-  "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" \
+  "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" \
   >/etc/apt/sources.list.d/nodesource.list
 
 apt-get update
@@ -19,18 +19,23 @@ if [ ! -d /home/vagrant/.nvm ]; then
   sudo -u vagrant bash -c "curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/${NVM_VERSION}/install.sh | bash"
 fi
 
+if ! grep -q '# init node/npm' /home/vagrant/.bashrc; then
 cat <<'EOF' >>/home/vagrant/.bashrc
 
 # init node/npm
 export NVM_DIR="$HOME/.nvm"
 [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
 [ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
-export PATH="$NVM_BIN:$PATH"
 export PATH=${HOME}/.npm_local/bin/:${PATH}
 if command -v npm >/dev/null 2>&1; then
   source <(npm completion)
 fi
 EOF
+fi
+
+# Self-heal: an earlier version appended `export PATH="$NVM_BIN:$PATH"` with NVM_BIN undefined,
+# which prepends an empty entry (the cwd) to PATH. Drop the line if present.
+sed -i '/export PATH="\$NVM_BIN:\$PATH"/d' /home/vagrant/.bashrc
 
 if ! command -v bun >/dev/null 2>&1; then
   su - vagrant -c 'curl -fsSL https://bun.sh/install | bash'
