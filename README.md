@@ -343,6 +343,13 @@ pip install pyright
 
 Be careful on witch credentials do you give to the agents.
 
+The sandbox VM enforces, via the provisioning in `Vagrantfile.local` (personal, not
+versioned): root SSH for Vagrant (`config.ssh.username = "root"`), a restricted sudo
+allowlist for the `vagrant` user (`safe-apt`/`safe-dpkg`/`safe-rm`/`ls`/`cat`), no
+`sudo`/`docker`/`lxd` group membership, and an nftables egress firewall blocking all
+private networks (LAN/NAS/CGNAT) while public Internet stays allowed. Exceptions for
+legitimate LAN services go into the `lan-allow` set of the `sandbox-firewall` block.
+
 See also: https://github.com/camptocamp/c2c_iso_guidelines/blob/ai-guidelines/geospatial/ai_guidelines.md.
 
 In the file `github-skill-template.md` I propose the base of a skill I use to provide the GitHub token. to use that you should also add the wrapper in `scripts/<name>-token` with:

@@ -12,6 +12,12 @@ echo \
   >/etc/apt/sources.list.d/nodesource.list
 
 apt-get update
+# NodeSource's nodejs bundles npm and declares Conflicts: npm (the Ubuntu package, a leftover of
+# the distro nodejs 18); purge it and its orphaned node-* libraries before upgrading nodejs.
+if dpkg -s npm >/dev/null 2>&1; then
+  apt-get purge -y npm
+  apt-get autoremove -y --purge
+fi
 apt-get install -y --no-install-recommends nodejs
 
 NVM_VERSION="v0.40.3"

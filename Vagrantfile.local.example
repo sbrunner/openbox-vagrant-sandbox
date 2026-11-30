@@ -18,9 +18,15 @@
 # Writable mount (use only when needed)
 # project_mount.call("~/code/my-active-project", "/projects/my-active-project", writable: true)
 
-config.vm.provision "shell", privileged: false, inline: <<~SHELL
-    # python3 -m venv .venv
-    # PATH="$HOME/.venv/bin:$PATH"
-    # echo 'PATH="$HOME/.venv/bin:$PATH"' >> /home/vagrant/.bashrc
-    # pip install pyright
-SHELL
+# Never build a virtualenv inside a VirtualBox shared folder (vboxsf): pip's package
+# replacement (rename + delete) corrupts the venv there. Use provision/repo_venv.sh, which
+# builds the venv on the guest's local disk and symlinks <repo>/.venv to it. Wire it per repo:
+config.vm.provision "shell", privileged: false, path: "provision/repo_venv.sh",
+                        args: "/home/sbrunner/Documents Stéphane/AI"
+
+# config.vm.provision "shell", privileged: false, inline: <<~SHELL
+#     # python3 -m venv .venv        # DON'T: venv on vboxsf breaks pip
+#     # PATH="$HOME/.venv/bin:$PATH"
+#     # echo 'PATH="$HOME/.venv/bin:$PATH"' >> /home/vagrant/.bashrc
+#     # pip install pyright
+# SHELL
