@@ -120,7 +120,9 @@ Vagrant.configure("2") do |config|
       target_dir = Shellwords.escape(File.dirname(mount[:target]))
 
       commands << "echo #{target}"
-      commands << "mkdir -p #{target_dir}"
+      # vagrant-owned: install -d (not mkdir -p) so an already existing root-owned
+      # directory gets its ownership fixed too; its content belongs to vagrant.
+      commands << "install -d -o vagrant -g vagrant -m 755 #{target_dir}"
       commands << "rm -rf #{target}"
       commands << "ln -s #{source} #{target}"
     end
