@@ -3,12 +3,21 @@ set -euo pipefail
 
 # OpenCode V2: the npm package is @opencode/cli (V1 was opencode-ai). Both provide the
 # `opencode` command and must not coexist, so remove a package-managed V1 first.
-# No --ignore-scripts here: the postinstall links the platform binary from the
-# @opencode/cli-linux-x64 optional dependency; ignoring scripts breaks the install.
+# The postinstall links the platform binary from the @opencode/cli-linux-x64 optional
+# dependency; the install must not run with scripts ignored.
 # See ./opencode.md for the V1 -> V2 migration notes (config, plugins, sessions).
 opencode_cli_version="2.5.1"
 npm uninstall -g opencode-ai
-npm install -g "@opencode/cli@${opencode_cli_version}"
+# --ignore-scripts=false: this fleet's ~/.npmrc files set ignore-scripts=true, and npm
+# would then skip the postinstall and leave only the placeholder script as binary.
+npm install -g --ignore-scripts=false "@opencode/cli@${opencode_cli_version}"
+# Fail the section loudly instead of shipping a VM without the command: npm rolls the
+# install back when postinstall errors, which otherwise only shows up as command not found.
+command -v opencode >/dev/null || {
+  echo "opencode not on PATH after install (npm prefix: $(npm config get prefix))" >&2
+  exit 1
+}
+opencode --version
 
 # Mozilla CQ: upstream integration is the release CLI plus `cq install --target opencode`.
 # Skipped when the opencode config already defines a cq MCP server (e.g. provided by a
