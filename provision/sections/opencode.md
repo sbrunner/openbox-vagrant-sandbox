@@ -22,9 +22,32 @@ memory, no source rewrite). Only three areas are intentional breaking changes:
 
 ## Steps for this sandbox (config lives on the host share `~/bin/ai/opencode/`)
 
-1. Back up sessions worth keeping while still on V1: `opencode export <sessionID>`.
-   The data dir (`~/.local/share/opencode`, host share `~/Documents Stéphane/ai/opencode`)
-   is reused by V2. Rollback is `npm uninstall -g @opencode/cli && npm install -g opencode-ai@1.19.6`
+1. Back up sessions while still on V1. There is no `export --all` flag, and
+   `opencode session list` only shows the sessions of the current project. The
+   session IDs are however global (exportable from any directory), so enumerate
+   every ID in the storage database. The `opencode-export-sessions` script
+   (`~/.local/bin`, idempotent, re-runnable) does this into
+   `~/.config/opencode/sessions`, on the host-backed share, so the exports
+   survive a box recreation:
+
+   ```bash
+   setsid nohup ~/.local/bin/opencode-export-sessions >/dev/null 2>&1 &
+   ```
+
+   Its core query, with `where directory = '<project>'` to scope to one project
+   (the `session` table also has `title` and `time_updated` to pick what matters):
+
+   ```bash
+   python3 -c 'import sqlite3, sys; [print(i) for (i,) in sqlite3.connect(
+     sys.argv[1], uri=True).execute("select id from session")]' \
+     "/home/vagrant/.local/share/opencode/opencode.db?mode=ro"
+   ```
+
+   Add `--sanitize` to strip sensitive transcript/file data. This is only needed
+   for portable copies of important sessions: the data dir
+   (`~/.local/share/opencode`, host share `~/Documents Stéphane/ai/opencode`) is
+   reused by V2 and is already backed up on the host. Rollback is
+   `npm uninstall -g @opencode/cli && npm install -g opencode-ai@1.19.6`
    (`opencode uninstall` keeps config and sessions).
 2. Provision / reinstall as above (`@opencode/cli`, pinned in `80_opencode.sh`).
 3. Port the plugins (the real work):
