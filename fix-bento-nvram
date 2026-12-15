@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Remove the NVRAM hardware items (OVF ResourceType 32768) from a bento
+# VirtualBox box.ovf: VirtualBox 7.2.4 fails the import with
+# "Unknown resource type 32768 in hardware item". The NVRAM file itself and its
+# References <File> entry stay untouched; VirtualBox ignores them once the
+# hardware item is gone, and recreates a fresh NVRAM at first boot.
+# Run on the host, against the unpacked box directory in ~/.vagrant.d.
+# See https://github.com/AlmaLinux/cloud-images/issues/303 (same bug, same fix).
+set -euo pipefail
+
+box_dir="${1:-$HOME/.vagrant.d/boxes/bento-VAGRANTSLASH-ubuntu-26.04/202606.01.0/amd64/virtualbox}"
+ovf="$box_dir/box.ovf"
+mf="$box_dir/box.mf"
+
+[ -f "$ovf" ] || { echo "not found: $ovf" >&2; exit 1; }
+cp -a "$ovf" "$ovf.orig"
+[ -f "$mf" ] && cp -a "$mf" "$mf.orig"
+
+python3 - "$ovf" "$mf" <<'PY'
+import hashlib, pathlib, re, sys
+
+ovf, mf = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+
+text = ovf.read_text()
+blocks = re.findall(r"\n[ \t]*<Item>.*?</Item>", text, re.S)
+bad = [b for b in blocks if "<rasd:ResourceType>32768</rasd:ResourceType>" in b]
+if not bad:
+    print("no ResourceType 32768 item found; box.ovf left unchanged")
+else:
+    for b in bad:
+        text = text.replace(b, "", 1)
+    ovf.write_text(text)
+    print(f"removed {len(bad)} NVRAM item(s) from {ovf}")
+
+if mf.exists():
+    data = ovf.read_bytes()
+    out = []
+    for line in mf.read_text().splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[1] == "box.ovf":
+            algo = "sha256" if len(parts[0]) == 64 else "sha1"
+            out.append(f"{hashlib.new(algo, data).hexdigest()}  box.ovf")
+        else:
+            out.append(line)
+    mf.write_text("\n".join(out) + "\n")
+    print(f"refreshed box.ovf hash in {mf}")
+PY

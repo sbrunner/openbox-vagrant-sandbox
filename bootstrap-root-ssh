@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# One-time root SSH bootstrap for a freshly created sandbox VM. The bento boxes
+# do not ship /root/.ssh/authorized_keys while Vagrantfile.local commutes as
+# root (config.ssh.username = "root"), so the first vagrant up loops on
+# "Warning: Authentication failure. Retrying..." until it times out.
+#
+# Run on the HOST, from the project folder, with the VM booted (after the first
+# failed vagrant up). It connects as the vagrant user on the forwarded port from
+# vagrant ssh-config (the port is only stable until a collision shifts it, so
+# never hard-code 2222) and installs root's authorized_keys. Vagrant's sudo is
+# unrestricted only on a never-provisioned VM: if this script reports a sudo
+# refusal, the VM has already completed provisioning and needs nothing here.
+# Re-run vagrant up afterwards.
+set -euo pipefail
+
+# First argument: the project folder (defaults to the script's own directory).
+project_dir="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+cd "$project_dir"
+
+ssh_config="$(vagrant ssh-config)"
+port="$(sed -n 's/^ *Port \([0-9][0-9]*\).*/\1/p' <<<"$ssh_config" | head -1)"
+key="$(sed -n 's/^ *IdentityFile  *\(.*\)/\1/p' <<<"$ssh_config" | head -1)"
+
+[ -n "$port" ] && [ -n "$key" ] || {
+  echo "bootstrap-root-ssh: no Port/IdentityFile in vagrant ssh-config; is the VM created?" >&2
+  exit 1
+}
+
+ssh -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -o ConnectTimeout=10 -i "$key" -p "$port" vagrant@127.0.0.1 <<'REM'
+set -eu
+if sudo test -s /root/.ssh/authorized_keys; then
+  echo "root already has authorized_keys; nothing to do (is this the VM you meant? hostname: $(hostname))"
+  exit 0
+fi
+sudo install -d -m 700 /root/.ssh
+sudo cp /home/vagrant/.ssh/authorized_keys /root/.ssh/authorized_keys
+sudo chmod 600 /root/.ssh/authorized_keys
+echo "root SSH keys installed on $(hostname)"
+REM
