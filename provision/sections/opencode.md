@@ -25,23 +25,26 @@ memory, no source rewrite). Only three areas are intentional breaking changes:
 1. Back up sessions while still on V1. There is no `export --all` flag, and
    `opencode session list` only shows the sessions of the current project. The
    session IDs are however global (exportable from any directory), so enumerate
-   every ID in the storage database. The `opencode-export-sessions` script
-   (`~/.local/bin`, idempotent, re-runnable) does this into
-   `~/.config/opencode/sessions`, on the host-backed share, so the exports
-   survive a box recreation:
+   every ID in the storage database. The loop is idempotent (existing files are
+   skipped), and the target `~/.config/opencode/sessions` lives on the
+   host-backed share, so the exports survive a box recreation:
 
    ```bash
-   setsid nohup ~/.local/bin/opencode-export-sessions >/dev/null 2>&1 &
+   dest=/home/vagrant/.config/opencode/sessions
+   mkdir -p "$dest"
+   python3 -c 'import sqlite3, sys; [print(i) for (i,) in sqlite3.connect(sys.argv[1], uri=True).execute("select id from session")]' \
+     "file:/home/vagrant/.local/share/opencode/opencode.db?mode=ro" |
+   while read -r id; do
+     [ -s "$dest/$id.json" ] || opencode export "$id" > "$dest/$id.json"
+   done
    ```
 
-   Its core query, with `where directory = '<project>'` to scope to one project
-   (the `session` table also has `title` and `time_updated` to pick what matters):
+   The `file:` prefix is mandatory: with `uri=True`, SQLite otherwise takes the
+   whole string literally and silently opens a fresh empty `opencode.db?mode=ro`
+   file instead of the real database.
 
-   ```bash
-   python3 -c 'import sqlite3, sys; [print(i) for (i,) in sqlite3.connect(
-     sys.argv[1], uri=True).execute("select id from session")]' \
-     "/home/vagrant/.local/share/opencode/opencode.db?mode=ro"
-   ```
+   (`where directory = '<project>'` scopes the query to one project; the
+   `session` table also has `title` and `time_updated` to pick what matters.)
 
    Add `--sanitize` to strip sensitive transcript/file data. This is only needed
    for portable copies of important sessions: the data dir
