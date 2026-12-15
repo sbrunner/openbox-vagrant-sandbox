@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-npm install -g opencode-ai
+# OpenCode V2: the npm package is @opencode/cli (V1 was opencode-ai). Both provide the
+# `opencode` command and must not coexist, so remove a package-managed V1 first.
+# No --ignore-scripts here: the postinstall links the platform binary from the
+# @opencode/cli-linux-x64 optional dependency; ignoring scripts breaks the install.
+# See ./opencode.md for the V1 -> V2 migration notes (config, plugins, sessions).
+opencode_cli_version="2.5.1"
+npm uninstall -g opencode-ai
+npm install -g "@opencode/cli@${opencode_cli_version}"
 
 # Mozilla CQ: upstream integration is the release CLI plus `cq install --target opencode`.
 # Skipped when the opencode config already defines a cq MCP server (e.g. provided by a

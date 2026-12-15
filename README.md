@@ -75,7 +75,7 @@ Default enabled sections:
 - `base`: core build tools and common utilities
 - `python`: Python toolchain + venv + pyenv bootstrap
 - `node`: Node.js 22 + nvm + Bun
-- `opencode`: global `opencode-ai` npm package
+- `opencode`: global `@opencode/cli` npm package (OpenCode V2)
 
 Optional sections you can enable in `Vagrantfile.local`:
 
@@ -117,7 +117,7 @@ provision_sections = ["base", "python", "docker", "node", "gh"]
 | `k8s` | `kubectl` and `kubelogin` | Client-side tools only |
 | `gh` | GitHub CLI + shell completion | Handy for PR/issue workflows |
 | `security` | SSH hardening + UFW + IPv4 forwarding | Apply when you want stricter VM defaults |
-| `opencode` | `npm install -g opencode-ai` | Optional convenience install |
+| `opencode` | `npm install -g @opencode/cli` (pinned, V2) | Optional convenience install, see `provision/sections/opencode.md` |
 | `cleanup` | apt cache/list cleanup | Always executed, not configurable |
 
 ### Common presets
@@ -296,15 +296,18 @@ vagrant up
 
 ## Install OpenCode inside the VM
 
-If you do not enable the optional `opencode` section, install OpenCode once per VM:
+If you do not enable the optional `opencode` section, install OpenCode V2 once per VM:
 
 ```bash
 vagrant ssh
-curl -fsSL https://opencode.ai/install | bash
+curl -fsSL https://opencode.ai/v2/install | bash
 echo 'export PATH="$HOME/.opencode/bin:$PATH"' >> ~/.profile
 source ~/.profile
 opencode --version
 ```
+
+For the V1 -> V2 migration notes (config, plugins, sessions), see
+`provision/sections/opencode.md`.
 
 If you run non-interactive commands with `vagrant ssh -c`, use the full binary path:
 
