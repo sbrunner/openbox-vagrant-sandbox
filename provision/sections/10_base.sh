@@ -20,6 +20,14 @@ apt-get install -y --no-install-recommends \
   xclip \
   zip
 
-# Enable NTP time synchronization (needed on VirtualBox where the clock drifts across suspend/resume)
-systemctl enable --now systemd-timesyncd
-timedatectl set-ntp true
+# Enable NTP time synchronization (needed on VirtualBox where the clock drifts across suspend/resume).
+# Not every Ubuntu image ships systemd-timesyncd (newer boxes carry chrony instead), so use the
+# unit that exists and fall back to installing chrony; failing here would abort the whole base
+# section for a mere time-sync detail.
+if systemctl cat systemd-timesyncd.service >/dev/null 2>&1; then
+  systemctl enable --now systemd-timesyncd
+  timedatectl set-ntp true
+else
+  apt-get install -y --no-install-recommends chrony
+  systemctl enable --now chrony
+fi
