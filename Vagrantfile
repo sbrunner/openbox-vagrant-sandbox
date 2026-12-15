@@ -95,7 +95,7 @@ Vagrant.configure("2") do |config|
     raise "Unknown provision section(s): #{unknown_sections.join(", ")}. Allowed values: #{allowed_sections.join(", ")}."
   end
 
-  config.vm.box = "bento/ubuntu-24.04"
+  config.vm.box = "bento/ubuntu-26.04"
   config.vm.hostname = vm_hostname
   config.vm.boot_timeout = 600
   config.ssh.forward_x11 = true

@@ -1,8 +1,8 @@
-# OpenCode Sandbox VMs with Vagrant Worktrees (Ubuntu 24.04)
+# OpenCode Sandbox VMs with Vagrant Worktrees (Ubuntu 26.04)
 
-This folder contains a Vagrant setup for a headless Ubuntu 24.04 VM suitable for running OpenCode agents in a sandbox environment.
+This folder contains a Vagrant setup for a headless Ubuntu 26.04 VM suitable for running OpenCode agents in a sandbox environment.
 
-Base box: `bento/ubuntu-24.04` (VirtualBox provider).
+Base box: `bento/ubuntu-26.04` (VirtualBox provider).
 
 VirtualBox VM name/hostname are auto-derived from the folder name and path, so multiple worktrees do not collide.
 
