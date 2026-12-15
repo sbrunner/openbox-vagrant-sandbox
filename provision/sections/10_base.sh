@@ -19,3 +19,7 @@ apt-get install -y --no-install-recommends \
   xauth \
   xclip \
   zip
+
+# Enable NTP time synchronization (needed on VirtualBox where the clock drifts across suspend/resume)
+systemctl enable --now systemd-timesyncd
+timedatectl set-ntp true
