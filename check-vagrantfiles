@@ -48,7 +48,7 @@ def provisioner_bodies(file)
     line = lines[index]
     next if line.match?(/\A\s*#/)
 
-    tag = line[/<<~'?([A-Z]+)'?/, 1] or next
+    tag = line[/<<~'?([A-Z]+)'?\s*\z/, 1] or next
     body = []
     ((index + 1)...lines.size).each do |current|
       break if lines[current].strip == tag
@@ -83,6 +83,7 @@ def leaked_files
 end
 
 failures = []
+bodies = 0
 
 VAGRANTFILES.each do |file|
   output, status = run(["ruby", "-c", file])
@@ -91,7 +92,15 @@ VAGRANTFILES.each do |file|
     failures << "ruby #{name(file)}: #{output.lines.first.to_s.delete_prefix("#{file}: ").strip}"
   end
 
-  provisioner_bodies(file).each do |label, code|
+  extracted = provisioner_bodies(file)
+  bodies += extracted.size
+
+  # An extractor that silently matches nothing would run bash on empty files and report success,
+  # so the number of heredoc openers has to agree with the number of bodies.
+  openers = File.readlines(file, chomp: true).count { |line| line.include?("<<~") && !line.match?(/\A\s*#/) }
+  failures << "shell #{name(file)}: #{openers - extracted.size} heredoc(s) not extracted" if openers != extracted.size
+
+  extracted.each do |label, code|
     Tempfile.create(["provisioner-", ".sh"]) do |script|
       script.write(code)
       script.close
@@ -107,7 +116,7 @@ failures << "drift #{DRIFT_PAIR.join(" / ")}: unexpected lines #{unexpected.map(
 
 leaked_files.each { |file| failures << "privacy #{file} contains a personal host path" }
 
-puts "check-vagrantfiles: #{VAGRANTFILES.size} Vagrantfile(s), #{SHELL_SCRIPTS.size} script(s)"
+puts "check-vagrantfiles: #{VAGRANTFILES.size} Vagrantfile(s), #{bodies} provisioner body(s), #{SHELL_SCRIPTS.size} script(s)"
 failures.each { |failure| puts "FAIL #{failure}" }
 puts(failures.empty? ? "check-vagrantfiles: OK" : "check-vagrantfiles: #{failures.size} failure(s)")
 exit(failures.empty? ? 0 : 1)
