@@ -1,0 +1,23 @@
+---
+# Validates the Vagrantfiles that are in the repository: the main one, the example, the
+# sanitized fixtures standing in for the untracked personal files, and all the shell code.
+# Nothing here needs VirtualBox or Vagrant, see check-vagrantfiles.
+name: Check Vagrantfiles
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vagrantfiles:
+    name: Vagrantfiles
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run the checks
+        run: ./check-vagrantfiles
