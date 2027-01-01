@@ -1,7 +1,10 @@
-# Vagrant state and artifacts
-.vagrant/
+# Vagrant state and artifacts (one folder per box version)
+.vagrant*/
 *.box
+
+# Personal mounts and host paths: only their sanitized copies under test/fixtures are tracked
 Vagrantfile.local
+Vagrantfile.local.non-sudo
 
 # Logs and temporary files
 *.log

@@ -68,6 +68,54 @@ vagrant status
 
 If `vagrant up` fails early with provider compatibility errors, upgrade Vagrant first and retry.
 
+## Checking the Vagrantfiles without a VM
+
+`check-vagrantfiles` validates the Vagrantfiles and all the shell they carry, with `ruby`,
+`bash` and `shellcheck` only: no Vagrant, no VirtualBox, no VM.
+
+```bash
+./check-vagrantfiles
+```
+
+What it checks, for each variant it finds:
+
+- `ruby` the file parses.
+- `dsl` it evaluates against a stub of the Vagrant DSL. A typo in a setting name
+  (`previleged:`), an unknown `run:` policy, a nested `vb.customize` array or an undefined
+  local fails here instead of on the next `vagrant up`.
+- `shell` every provisioner body, captured already interpolated, passes `bash -n` and
+  `shellcheck --severity=error`, and each `path:` points at an existing script.
+- `layout` provisioner names and mount destinations are unique, and every section listed in
+  `provision_sections` exists both in `allowed_sections` and as `provision/sections/NN_name.sh`.
+- `drift` `Vagrantfile.local` and `Vagrantfile.local.non-sudo` differ only on the allowlisted
+  lines (see `DRIFT_ALLOWLIST`), so the two variants cannot diverge silently.
+- `privacy` no tracked file contains a personal host path.
+
+Only `ruby` and `bash` are required; `shellcheck` is used when installed.
+
+### Personal files and the CI
+
+`Vagrantfile.local` and `Vagrantfile.local.non-sudo` are gitignored, so the CI cannot see them.
+It runs the same checks on sanitized copies, committed under `test/fixtures/`. Regenerate them
+after editing a personal file:
+
+```bash
+./check-vagrantfiles --sanitize
+git add test/fixtures
+```
+
+`check-vagrantfiles` fails when a fixture no longer matches its source, so a forgotten
+regeneration shows up on the next commit instead of in CI.
+
+### Pre-commit hook
+
+```bash
+prek install --install-hooks
+```
+
+`.pre-commit-config.yaml` runs `check-vagrantfiles` on every commit, on the real files and on
+the fixtures together.
+
 ## Provisioning profile
 
 Default enabled sections:
