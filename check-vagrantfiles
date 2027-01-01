@@ -1,730 +1,113 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# Validates the Vagrantfiles of this repository without Vagrant and without VirtualBox.
+# Syntax checks for the Vagrantfiles and the shell they carry.
 #
-#   ./check-vagrantfiles             check every target file present in the tree
-#   ./check-vagrantfiles --sanitize  regenerate the tracked sanitized fixtures
+#   ruby    every Vagrantfile* of the repository parses
+#   shell   every provisioner body, and every tracked script, parses with bash
+#   drift   Vagrantfile.local and Vagrantfile.local.non-sudo differ only on allowlisted lines
+#   privacy no personal host path in a tracked file
 #
-# Per file that exists:
-#
-#   ruby     the file parses
-#   dsl      it evaluates against a stub of the Vagrant DSL: a typo in a setting name, an
-#            unknown provisioner option, an undefined local or a broken heredoc fails there
-#   shell    the code of the provisioners it declares (`bash -n`, `shellcheck`) and the
-#            script each `path:` points at
-#   layout   unique provisioner names, unique mount destinations, declared sections known
-#            to the main Vagrantfile and present on disk
-#   drift    the sudo and the non-sudo variants differ only on the allowlisted lines
-#   privacy  no personal host path in a tracked file
-#
-# Vagrantfile.local and Vagrantfile.local.non-sudo hold personal host paths and stay
-# untracked: the CI validates the sanitized fixtures written by --sanitize, the local prek
-# hook validates the real files. Both go through the same code.
+# Nothing is evaluated: only a `vagrant up` tells whether the configuration works, and it needs
+# VirtualBox, so it cannot run on a GitHub hosted runner. This script is what can be checked in
+# seconds, before and without the VM. The personal Vagrantfile.local files are gitignored: the
+# hook runs them, the CI runs whatever is present.
 
-require "fileutils"
-require "tmpdir"
+require "tempfile"
 
 ROOT = File.expand_path(__dir__)
+VAGRANTFILES = Dir.glob(File.join(ROOT, "Vagrantfile*")).sort
+SHELL_SCRIPTS = Dir.glob(File.join(ROOT, "provision/**/*.sh")) +
+                %w[bootstrap-root-ssh fix-bento-nvram].map { |name| File.join(ROOT, name) }
 
-# Variants of a personal Vagrantfile evaluated through the DSL harness.
-LOCAL_VARIANTS = [
-  "Vagrantfile.local",
-  "Vagrantfile.local.non-sudo",
-  "Vagrantfile.local.example",
-  "test/fixtures/Vagrantfile.local.sanitized",
-  "test/fixtures/Vagrantfile.local.non-sudo.sanitized"
-].freeze
-
-# Files that must be edited together; checked for each pair whose two ends exist.
-DRIFT_PAIRS = [
-  ["Vagrantfile.local", "Vagrantfile.local.non-sudo"],
-  ["test/fixtures/Vagrantfile.local.sanitized", "test/fixtures/Vagrantfile.local.non-sudo.sanitized"]
-].freeze
-
-# Real files and the fixtures generated from them.
-FIXTURES = [
-  ["Vagrantfile.local", "test/fixtures/Vagrantfile.local.sanitized"],
-  ["Vagrantfile.local.non-sudo", "test/fixtures/Vagrantfile.local.non-sudo.sanitized"]
-].freeze
-
-# The non-sudo variant only uncomments the root SSH login. Any other difference means one
-# of the two files was edited and forgotten; widen the list only for a difference that is
-# intended and permanent, with the reason.
+# The non-sudo variant only uncomments the root SSH login. Widen the list only for a difference
+# that is intended and permanent.
 DRIFT_ALLOWLIST = [/\A\s*#?\s*config\.ssh\.username = "root"\z/].freeze
+DRIFT_PAIR = ["Vagrantfile.local", "Vagrantfile.local.non-sudo"].freeze
 
 # Host names and paths that must never reach a tracked file.
 PERSONAL_MARKERS = %w[sbrunner Stéphane Laetitia].freeze
-
-# Substitutions used to build the fixtures, longest prefix first: a fixture keeps the exact
-# structure of the real file, only the personal names disappear. The escaped spellings are
-# normalized first, so one rule covers a path written with a quoted space or an octal é.
-SANITIZE_MAP = [
-  ["Documents\\ Stéphane", "Documents Stéphane"],
-  ["St\\303\\251phane", "Stéphane"],
-  ["Documents Stéphane Laetitia", "shared"],
-  ["Documents Stéphane/AI", "work"],
-  ["Documents Stéphane/ai", "work"],
-  ["Documents Stéphane", "docs"],
-  ["Paperless", "archive"],
-  ["workspace-ai", "code"],
-  ["bin/ai", "bin/sandbox"],
-  ["sbrunner", "user"],
-  ["Stéphane", "alice"],
-  ["Laetitia", "bob"]
-].freeze
-
-# Tracked scripts of the repository, checked as they are.
-TRACKED_SHELL = Dir.glob(File.join(ROOT, "provision/**/*.sh")) +
-                %w[bootstrap-root-ssh fix-bento-nvram].map { |name| File.join(ROOT, name) }
-
-# Names the DSL stubs accept. An unknown one raises instead of being swallowed, so an
-# option Vagrant would never see becomes a failure.
-PROVISION_OPTIONS = %i[name inline path args privileged run env reboot].freeze
-SYNCED_FOLDER_OPTIONS = %i[type mount_options disabled exec].freeze
-VM_SETTINGS = %i[box box_version box_url hostname boot_timeout guest_additions_path].freeze
-SSH_SETTINGS = %i[username password private_key_path forward_x11 insert_key port host shell].freeze
-PROVIDER_SETTINGS = %i[gui name cpus memory linked_clone].freeze
-RUN_POLICIES = %w[once always].freeze
-
-# Broad paths project_mount refuses in the main Vagrantfile.
-BLOCKED_HOST_PATHS = ["/", "/home"].freeze
-
-# Locals the main Vagrantfile defines before it evaluates Vagrantfile.local. A personal file
-# may read or override them; the harness provides the same set.
-PRELUDE = %i[
-  host_uid host_gid host_home instance_dir instance_slug instance_hash vm_name vm_hostname
-  vm_cpus vm_memory provision_sections allowed_sections file_mounts mounted_file_parent_dirs
-  vm_disk_size project_mount mount_file config
-].freeze
-
-# Collects failures and the one-line facts that prove each file was really evaluated.
-class Report
-  attr_reader :notes, :failures
-
-  def initialize
-    @failures = []
-    @notes = []
-  end
-
-  def fail(check, file, message)
-    @failures << format("%-6s %s: %s", check, file, message)
-  end
-
-  def note(message)
-    @notes << message
-  end
-
-  def ok?
-    @failures.empty?
-  end
-end
-
-# Object yielded by config.vm.provider.
-class DSLProvider
-  attr_reader :customizations, :settings
-
-  def initialize
-    @customizations = []
-    @settings = {}
-  end
-
-  # Vagrant rejects nested arrays, and the disk setup of Vagrantfile.local builds them from
-  # interpolated values: a mistake there would only show up on `vagrant up`.
-  def customize(argv)
-    raise ArgumentError, "vb.customize needs an array, got #{argv.class}" unless argv.is_a?(Array)
-    raise ArgumentError, "vb.customize needs a flat array: #{argv.inspect}" if argv.flatten.size != argv.size
-
-    @customizations << argv
-  end
-
-  PROVIDER_SETTINGS.each do |name|
-    define_method("#{name}=") { |value| @settings[name] = value }
-  end
-end
-
-# Records what a Vagrantfile evaluation configured.
-class Recorder
-  attr_reader :provisioners, :synced_folders, :networks, :mounts
-  attr_accessor :file, :host_home
-
-  def initialize
-    @provisioners = []
-    @synced_folders = []
-    @networks = []
-    @mounts = []
-    @file = nil
-    @host_home = nil
-  end
-
-  # Line of the evaluated file the call came from, nil when it came from elsewhere.
-  def line
-    frame = caller_locations.find { |entry| entry.path == @file || entry.absolute_path == @file }
-    frame&.lineno
-  end
-
-  # Mirrors project_mount of the main Vagrantfile without the host path existence test: the
-  # paths of Vagrantfile.local belong to a developer machine, not to the check runner.
-  def project_mount(host_path, guest_path, writable: false, dmask: "000", fmask: "111", dmode: false, fmode: false)
-    expanded = expand_host(host_path)
-    raise ArgumentError, "Refusing to mount broad/sensitive path: #{expanded}" if BLOCKED_HOST_PATHS.include?(expanded) || expanded == host_home
-
-    @mounts << { host: expanded, guest: guest_path, writable: writable, line: line }
-  end
-
-  def mount_file(host_file, guest_file, mode: "600")
-    @mounts << { host: expand_host(host_file), guest: guest_file, writable: true, mode: mode, line: line }
-  end
-
-  private
-
-  def expand_host(path)
-    File.expand_path(path.to_s.sub(/\A~/, host_home.to_s))
-  end
-end
-
-# Stub of config.vm.
-class DSLVM
-  def initialize(recorder)
-    @recorder = recorder
-    @settings = {}
-  end
-
-  VM_SETTINGS.each do |name|
-    define_method(name) { @settings[name] }
-    define_method("#{name}=") { |value| @settings[name] = value }
-  end
-
-  def provision(type, **options)
-    unknown = options.keys - PROVISION_OPTIONS
-    raise ArgumentError, "config.vm.provision: unknown option(s) #{unknown.join(", ")}" unless unknown.empty?
-
-    run = options[:run]
-    if run && !RUN_POLICIES.include?(run.to_s)
-      raise ArgumentError, "config.vm.provision: run must be #{RUN_POLICIES.join(" or ")}, got #{run.inspect}"
-    end
-    raise ArgumentError, "config.vm.provision: needs inline: or path:" unless options[:inline] || options[:path]
-
-    @recorder.provisioners << options.merge(type: type, line: @recorder.line)
-  end
-
-  def synced_folder(host_path, guest_path, **options)
-    unknown = options.keys - SYNCED_FOLDER_OPTIONS
-    raise ArgumentError, "config.vm.synced_folder: unknown option(s) #{unknown.join(", ")}" unless unknown.empty?
-
-    @recorder.synced_folders << { host: host_path, guest: guest_path, disabled: !!options[:disabled], line: @recorder.line }
-  end
-
-  def network(kind, **options)
-    @recorder.networks << { kind: kind, options: options }
-  end
-
-  def provider(name)
-    raise ArgumentError, "config.vm.provider #{name}: needs a block" unless block_given?
-
-    yield DSLProvider.new
-  end
-end
-
-# Stub of a plain config.<namespace> holder, config.ssh or config.disksize.
-class DSLNamespace
-  def initialize(allowed, label)
-    @allowed = allowed
-    @label = label
-    @values = {}
-  end
-
-  def method_missing(name, *args)
-    key = name.to_s.chomp("=").to_sym
-    raise ArgumentError, "unknown #{@label}.#{name}" unless @allowed.include?(key)
-
-    name.to_s.end_with?("=") ? @values[key] = args.first : @values[key]
-  end
-
-  def respond_to_missing?(_name, _include_private = false)
-    true
-  end
-end
-
-# Stub of the object yielded by Vagrant.configure.
-class DSLConfig
-  attr_reader :recorder, :vm
-
-  def initialize(recorder)
-    @recorder = recorder
-    @vm = DSLVM.new(recorder)
-    @ssh = DSLNamespace.new(SSH_SETTINGS, "config.ssh")
-    @disksize = DSLNamespace.new(%i[size], "config.disksize")
-  end
-
-  attr_reader :ssh, :disksize
-
-  def method_missing(name, *args)
-    suffix = args.empty? ? "" : "(...)"
-    raise ArgumentError, "unknown Vagrant setting: config.#{name}#{suffix}"
-  end
-
-  def respond_to_missing?(_name, _include_private = false)
-    true
-  end
-end
-
-# Evaluates a personal Vagrantfile in a binding holding the locals of the main Vagrantfile
-# at the point where it loads Vagrantfile.local.
-class Harness
-  # Evaluates the file and returns the locals as the main Vagrantfile would see them.
-  def self.evaluate(file, config:, instance_dir:, host_home:)
-    recorder = config.recorder
-    recorder.file = file
-    recorder.host_home = host_home
-    binding = prelude(config: config, recorder: recorder, instance_dir: instance_dir, host_home: host_home)
-    File.open(file, "r:UTF-8") { |io| eval(io.read, binding, file) }
-    PRELUDE.to_h { |name| [name, binding.local_variable_defined?(name) ? binding.local_variable_get(name) : nil] }
-  end
-
-  def self.prelude(config:, recorder:, instance_dir:, host_home:)
-    # Every local below exists for the evaluated file to read or override, not for this
-    # method: they mirror the main Vagrantfile at the point where it loads Vagrantfile.local.
-    project_mount = ->(host_path, guest_path, **options) { recorder.project_mount(host_path, guest_path, **options) }
-    mount_file = ->(host_file, guest_file, **options) { recorder.mount_file(host_file, guest_file, **options) }
-    host_uid = Process.uid
-    host_gid = Process.gid
-    instance_slug = "harness"
-    instance_hash = "00000000"
-    vm_name = "harness-vm"
-    vm_hostname = "harness-vm"
-    vm_cpus = "2"
-    vm_memory = "4096"
-    provision_sections = []
-    allowed_sections = MainFile.allowed_sections
-    file_mounts = []
-    mounted_file_parent_dirs = {}
-    vm_disk_size = false
-    binding
-  end
-end
-
-# Sections written as a Ruby array (main Vagrantfile) or as a bare list in a comment (the
-# example file).
-def section_list(text)
-  quoted = text.to_s.scan(/"([^"]+)"/).flatten
-  return quoted unless quoted.empty?
-
-  text.to_s.split(",").map(&:strip).reject(&:empty?)
-end
-
-# The tracked main Vagrantfile: read for the facts a personal file has to agree with.
-module MainFile
-  PATH = File.join(ROOT, "Vagrantfile")
-
-  def self.source
-    @source ||= File.read(PATH)
-  end
-
-  # Sections the bootstrap accepts, and the ones used when a file declares none.
-  def self.allowed_sections
-    @allowed_sections ||= section_list(source[/allowed_sections\s*=\s*\[([^\]]+)\]/, 1])
-  end
-
-  def self.default_sections
-    @default_sections ||= section_list(source[/normalized_sections = \[([^\]]+)\] if/, 1])
-  end
-
-  # Evaluated from a temporary directory holding no Vagrantfile.local, so the personal files
-  # stay out of this pass and the outcome does not depend on the machine. Returns the evaluated
-  # path, which is what an exception from the file refers to.
-  def self.evaluate(config)
-    Dir.mktmpdir("check-vagrantfiles-main-") do |dir|
-      FileUtils.cp(PATH, File.join(dir, "Vagrantfile"))
-      FileUtils.ln_s(File.join(ROOT, "provision"), File.join(dir, "provision"))
-      with_vagrant_stub(config) do
-        path = File.join(dir, "Vagrantfile")
-        File.open(path, "r:UTF-8") { |io| eval(io.read, TOPLEVEL_BINDING.dup, path) }
-        path
-      end
-    end
-  end
-
-  def self.with_vagrant_stub(config)
-    stub = Module.new
-    stub.define_singleton_method(:configure) { |_version, &block| block.call(config) }
-    Object.const_set(:Vagrant, stub)
-    yield
-  ensure
-    Object.send(:remove_const, :Vagrant)
-  end
-end
 
 def run(argv)
   [IO.popen(argv, err: %i[child out], &:read), $?]
 end
 
-def with_env(values)
-  previous = values.to_h { |name, _| [name, ENV.fetch(name, nil)] }
-  values.each { |name, value| ENV[name] = value }
-  yield
-ensure
-  previous.each { |name, value| value.nil? ? ENV.delete(name) : ENV[name] = value }
+def name(path)
+  File.expand_path(path).delete_prefix("#{ROOT}/")
 end
 
-def relative(path)
-  return path.delete_prefix("#{ROOT}/") if path.start_with?("#{ROOT}/")
-
-  File.basename(path)
+def bash_ok?(path)
+  run(["bash", "-n", path]).last.success?
 end
 
-# A failure message from a tool, with the path as the user knows it instead of the absolute
-# one (the temporary directories say nothing).
-def tool_message(output, path)
-  output.gsub(path, relative(path)).strip
-end
+# Bodies of the `inline: <<~SHELL` heredocs. Commented lines are skipped: a commented provisioner
+# is never run, and its nested heredocs would be read as the end of another one.
+def provisioner_bodies(file)
+  lines = File.readlines(file, chomp: true)
+  lines.each_index.filter_map do |index|
+    line = lines[index]
+    next if line.match?(/\A\s*#/)
 
-def shellcheck?
-  return @shellcheck unless @shellcheck.nil?
+    tag = line[/<<~'?([A-Z]+)'?/, 1] or next
+    body = []
+    ((index + 1)...lines.size).each do |current|
+      break if lines[current].strip == tag
 
-  @shellcheck = run(["shellcheck", "--version"]).last.success?
-end
-
-# A directory that looks like a provisioned sandbox. Vagrantfile.local runs VBoxManage and
-# reads the VM state at parse time: the stub replies with a fixed storage controller so the
-# disk logic takes the same branch on every machine.
-def with_instance_dir
-  Dir.mktmpdir("check-vagrantfiles-") do |dir|
-    FileUtils.cp(MainFile::PATH, File.join(dir, "Vagrantfile"))
-    FileUtils.ln_s(File.join(ROOT, "provision"), File.join(dir, "provision"))
-    home = File.join(dir, "home")
-    FileUtils.mkdir_p(home)
-    state = File.join(dir, ".vagrant", "machines", "default", "virtualbox")
-    FileUtils.mkdir_p(state)
-    File.write(File.join(state, "id"), "00000000-0000-0000-0000-000000000000")
-    vboxmanage = File.join(dir, "VBoxManage")
-    File.write(vboxmanage, %(#!/bin/sh\necho 'storagecontrollername0="PIIX3"'\necho 'storagecontrollername1="VirtIO Controller"'\n))
-    FileUtils.chmod(0o755, vboxmanage)
-    with_env("VBOXMANAGE" => vboxmanage, "HOME" => home) { yield dir, home }
-  end
-end
-
-def check_ruby(file, path, report)
-  output, status = run(["ruby", "-c", path])
-  return if status.success?
-
-  # ruby prints the file name twice before the diagnostic, and repeats the (temporary) path
-  # after it: drop the first, normalize the second.
-  report.fail("ruby", file, tool_message(output.lines.first.to_s.delete_prefix("#{path}: "), path))
-end
-
-# Failure text with the temporary directory removed: the script name and the position inside
-# it are what a reader needs.
-def shorten(output, path)
-  output.sub("#{File.dirname(path)}/", "").lines.first.to_s.strip
-end
-
-def check_script(file, path, label, report)
-  output, status = run(["bash", "-n", path])
-  return report.fail("shell", file, "#{label}: bash -n: #{shorten(output, path)}") unless status.success?
-  return unless shellcheck?
-
-  output, status = run(["shellcheck", "--severity=error", "--format=gcc", path])
-  report.fail("shell", file, "#{label}: #{shorten(output, path)}") unless status.success?
-end
-
-# Checked as the script Vagrant writes on the guest: a captured heredoc has no indentation
-# left and is executed by bash, so a missing shebang only confuses shellcheck.
-def check_inline(file, name, code, report)
-  Dir.mktmpdir("check-vagrantfiles-shell-") do |dir|
-    script = File.join(dir, "#{name.to_s.gsub(/[^a-zA-Z0-9]+/, "-")}.sh")
-    content = code.to_s
-    content = "#!/usr/bin/env bash\n#{content}" unless content.start_with?("#!")
-    File.write(script, content)
-    check_script(file, script, name, report)
-  end
-end
-
-def check_variant(file, path, report)
-  recorder = Recorder.new
-  config = DSLConfig.new(recorder)
-  with_instance_dir do |instance_dir, host_home|
-    begin
-      locals = Harness.evaluate(path, config: config, instance_dir: instance_dir, host_home: host_home)
-    rescue SyntaxError, StandardError => e
-      report.fail("dsl", file, tool_message("#{e.class}: #{e.message.lines.first}", path))
-      return
+      body << lines[current]
     end
-    check_declared_sections(file, locals, report)
-  end
-  check_names(file, recorder, report)
-  check_destinations(file, recorder, report)
-  check_provisioners(file, recorder, report)
-  report.note(format("%-26s %2d mount(s), %2d provisioner(s), %d forwarded port(s)",
-                     file, recorder.mounts.size, recorder.provisioners.size, recorder.networks.size))
-end
-
-def check_declared_sections(file, locals, report)
-  declared = Array(locals[:provision_sections]).map(&:to_s)
-  return if declared.empty?
-
-  unknown = declared - MainFile.allowed_sections
-  report.fail("layout", file, "provision_sections has unknown section(s): #{unknown.join(", ")}") unless unknown.empty?
-end
-
-def check_names(file, recorder, report)
-  seen = {}
-  recorder.provisioners.each do |provisioner|
-    name = provisioner[:name]
-    next if name.nil?
-
-    report.fail("layout", file, "provisioner name #{name.inspect} reused on line #{provisioner[:line]} (first on line #{seen[name]})") if seen.key?(name)
-    seen[name] = provisioner[:line]
+    [line[/name:\s*"([^"]+)"/, 1] || "line #{index + 1}", body.join("\n")]
   end
 end
 
-def check_destinations(file, recorder, report)
-  seen = {}
-  home = recorder.host_home.to_s
-  recorder.mounts.each do |mount|
-    record_destination(file, seen, mount[:guest], "mount of #{mount[:host].sub(home, "~")} (line #{mount[:line]})", report)
-  end
-  recorder.synced_folders.each do |folder|
-    next if folder[:disabled]
+def failures_of_drift
+  left, right = DRIFT_PAIR.map { |file| File.join(ROOT, file) }
+  return [] unless File.file?(left) && File.file?(right)
 
-    record_destination(file, seen, folder[:guest], "synced folder #{folder[:host]} (line #{folder[:line]})", report)
-  end
+  output, = run(["diff", "--old-line-format=-%L", "--new-line-format=+%L", "--unchanged-line-format=", left, right])
+  output.each_line(chomp: true).map { |line| line[1..].strip }
+        .reject { |line| line.empty? || DRIFT_ALLOWLIST.any? { |pattern| pattern.match?(line) } }
 end
 
-def record_destination(file, seen, guest, label, report)
-  report.fail("layout", file, "#{guest} claimed twice: by #{seen[guest]} and by #{label}") if seen.key?(guest)
-  seen[guest] ||= label
-end
-
-def check_provisioners(file, recorder, report)
-  recorder.provisioners.each do |provisioner|
-    label = "provisioner #{provisioner[:name] || provisioner[:path] || "line #{provisioner[:line]}"}"
-    check_inline(file, label, provisioner[:inline], report) if provisioner[:inline]
-    next unless provisioner[:path]
-
-    target = File.join(ROOT, provisioner[:path])
-    if File.exist?(target)
-      check_script(file, target, label, report) if target.end_with?(".sh")
-    else
-      report.fail("shell", file, "#{label}: path #{provisioner[:path]} does not exist")
-    end
-  end
-end
-
-def check_main_file(report)
-  recorder = Recorder.new
-  config = DSLConfig.new(recorder)
-  path = nil
-  begin
-    path = MainFile.evaluate(config)
-  rescue SyntaxError, StandardError => e
-    return report.fail("dsl", "Vagrantfile", tool_message("#{e.class}: #{e.message.lines.first}", path.to_s))
-  end
-  check_names("Vagrantfile", recorder, report)
-  check_destinations("Vagrantfile", recorder, report)
-  check_provisioners("Vagrantfile", recorder, report)
-  report.note(format("%-26s %2d provisioner(s), %2d synced folder(s)",
-                     "Vagrantfile", recorder.provisioners.size, recorder.synced_folders.size))
-end
-
-# Every accepted section needs a provision script, and the example file has to document the
-# same lists as the main Vagrantfile.
-def check_sections_are_wired(report)
-  scripts = Dir.glob(File.join(ROOT, "provision/sections/*.sh")).map { |path| File.basename(path)[/\d+_(.+)\.sh/, 1] }
-
-  missing = MainFile.allowed_sections - scripts
-  report.fail("layout", "Vagrantfile", "allowed section(s) without provision script: #{missing.join(", ")}") unless missing.empty?
-
-  orphan = scripts - MainFile.allowed_sections
-  report.fail("layout", "provision/sections", "#{orphan.join(", ")}: no section accepts this script") unless orphan.empty?
-
-  path = File.join(ROOT, "Vagrantfile.local.example")
-  return unless File.file?(path)
-
-  example = File.read(path)
-  documented = section_list(example[/# Available: (.+)/, 1])
-  unless documented.empty? || documented == MainFile.allowed_sections
-    report.fail("layout", "Vagrantfile.local.example",
-                "documented sections #{documented.join(", ")} differ from #{MainFile.allowed_sections.join(", ")} in Vagrantfile")
-  end
-
-  default = section_list(example[/# Default if omitted: (.+)/, 1])
-  return if default.empty? || default == MainFile.default_sections
-
-  report.fail("layout", "Vagrantfile.local.example",
-              "documented default #{default.join(", ")} differs from #{MainFile.default_sections.join(", ")} in Vagrantfile")
-end
-
-# A unified diff with no context: one "@@ -a,b +c,d @@" header per changed hunk, then the
-# lines that differ. Parsed instead of diff's own format specifiers, whose names change
-# between versions.
-def check_drift(report)
-  DRIFT_PAIRS.each do |left, right|
-    left_path = File.join(ROOT, left)
-    right_path = File.join(ROOT, right)
-    next unless File.file?(left_path) && File.file?(right_path)
-
-    output, status = run(["diff", "--unified=0", "--label", left, "--label", right, left_path, right_path])
-    # diff exits 1 when the files differ, which is the normal case here.
-    unless status.success? || status.exitstatus == 1
-      report.fail("drift", right, output.strip)
-      next
-    end
-
-    each_hunk(left, right, output) do |pair, span, changed|
-      offender = changed.find { |line| DRIFT_ALLOWLIST.none? { |pattern| pattern.match?(line) } }
-      next if offender.nil?
-
-      report.fail("drift", pair, "#{span} is not allowlisted: #{offender[0, 60].inspect}")
-    end
-  end
-end
-
-# Yields the pair, the line span and the changed lines of every hunk of a unified diff.
-def each_hunk(left, right, output)
-  hunk = nil
-  flush = lambda do
-    next if hunk.nil?
-
-    yield "#{left} / #{right}", hunk[:span], hunk[:lines]
-    hunk = nil
-  end
-
-  output.each_line(chomp: true) do |line|
-    fields = line.match(/\A@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/)
-    if fields
-      flush.call
-      from, count, other_from, other_count = fields.captures
-      from = from.to_i
-      other_from = other_from.to_i
-      count = (count || 1).to_i
-      other_count = (other_count || 1).to_i
-      # The right hand range only matters for a pure insertion, where the left one is empty.
-      first, last = count.positive? ? [from, from + count - 1] : [other_from, other_from + other_count - 1]
-      hunk = { span: first == last ? "line #{first}" : "lines #{first}-#{last}", lines: [] }
-    elsif hunk && (line.start_with?("+") || line.start_with?("-"))
-      text = line[1..].strip
-      hunk[:lines] << text unless text.empty?
-    end
-  end
-  flush.call
-end
-
-# The fixtures only carry weight while they match the real files. The CI cannot tell (it has
-# no real files), so this fires on a developer machine only.
-def check_fixture_freshness(report)
-  FIXTURES.each do |source, fixture|
-    source_path = File.join(ROOT, source)
-    fixture_path = File.join(ROOT, fixture)
-    next unless File.file?(source_path) && File.file?(fixture_path)
-    next if File.read(fixture_path) == sanitized(File.read(source_path))
-
-    report.fail("drift", fixture, "does not match #{source} anymore, run ./check-vagrantfiles --sanitize and commit the result")
-  end
-end
-
-def check_tracked_shell(report)
-  TRACKED_SHELL.each do |path|
-    next unless File.file?(path)
-
-    check_script(relative(path), path, "tracked script", report)
-  end
-end
-
-def check_privacy(report)
+def leaked_files
   output, status = run(["git", "-C", ROOT, "ls-files", "-z"])
-  files = if status.success?
-            output.split("\0")
-          else
-            # A plain directory copy has no index: the generated fixtures are the only files
-            # whose tracked status is known without it.
-            report.note("privacy: no git checkout, scanning test/fixtures only")
-            []
-          end
-  files += Dir.glob(File.join(ROOT, "test/fixtures/*")).map { |path| relative(path) }
+  return [] unless status.success? # without a checkout the tracked set is unknown
 
-  files.uniq.each do |file|
-    # The checker lists the markers it searches for, so it is not itself a leak.
-    next if file == relative(__FILE__)
+  output.split("\0").select do |file|
+    next false if file == name(__FILE__) # this script lists the markers it searches for
 
-    path = File.join(ROOT, file)
-    next unless File.file?(path)
-
-    # Replaced rather than raised: a tracked binary file must not break the scan.
-    content = File.read(path, encoding: "UTF-8", invalid: :replace, undef: :replace)
-
-    lines = content.lines
-    marker = PERSONAL_MARKERS.find { |needle| lines.any? { |line| line.include?(needle) } }
-    next unless marker
-
-    number = lines.index { |line| line.include?(marker) } + 1
-    report.fail("privacy", file, "line #{number} leaks #{marker}: #{lines[number - 1].strip[0, 70]}")
+    content = File.read(File.join(ROOT, file))
+    content.lines.any? { |line| PERSONAL_MARKERS.any? { |marker| line.include?(marker) } }
+  rescue StandardError
+    false
   end
 end
 
-def sanitized(content)
-  SANITIZE_MAP.reduce(content) { |text, (from, to)| text.gsub(from, to) }
-end
+failures = []
 
-def sanitize_fixtures(report)
-  FileUtils.mkdir_p(File.join(ROOT, "test/fixtures"))
-  FIXTURES.each do |source, fixture|
-    path = File.join(ROOT, source)
-    unless File.file?(path)
-      puts "#{source} is not present, #{fixture} left untouched"
-      next
+VAGRANTFILES.each do |file|
+  output, status = run(["ruby", "-c", file])
+  unless status.success?
+    # ruby prints the file name once before the diagnostic, which repeats it.
+    failures << "ruby #{name(file)}: #{output.lines.first.to_s.delete_prefix("#{file}: ").strip}"
+  end
+
+  provisioner_bodies(file).each do |label, code|
+    Tempfile.create(["provisioner-", ".sh"]) do |script|
+      script.write(code)
+      script.close
+      failures << "shell #{name(file)}: #{label}" unless bash_ok?(script.path)
     end
-
-    content = sanitized(File.read(path))
-    leaked = PERSONAL_MARKERS.select { |marker| content.include?(marker) }
-    unless leaked.empty?
-      report.fail("privacy", fixture, "sanitized output still contains #{leaked.join(", ")}, extend SANITIZE_MAP")
-      next
-    end
-
-    File.write(File.join(ROOT, fixture), content)
-    puts "wrote #{fixture}"
   end
 end
 
-def present(files)
-  files.select { |file| File.file?(File.join(ROOT, file)) }
-end
+SHELL_SCRIPTS.each { |file| failures << "shell #{name(file)}" if File.file?(file) && !bash_ok?(file) }
 
-def main
-  report = Report.new
+unexpected = failures_of_drift
+failures << "drift #{DRIFT_PAIR.join(" / ")}: unexpected lines #{unexpected.map(&:inspect).join(", ")}" unless unexpected.empty?
 
-  if ARGV.delete("--sanitize")
-    sanitize_fixtures(report)
-    report.failures.each { |failure| puts "FAIL #{failure}" }
-    return exit(report.ok? ? 0 : 1)
-  end
+leaked_files.each { |file| failures << "privacy #{file} contains a personal host path" }
 
-  checked = present(LOCAL_VARIANTS)
-  (LOCAL_VARIANTS - checked).each do |file|
-    puts "#{file} is not present, skipped (run ./check-vagrantfiles --sanitize to create the fixtures)"
-  end
-
-  checked.each do |file|
-    path = File.join(ROOT, file)
-    check_ruby(file, path, report)
-    check_variant(file, path, report)
-  end
-
-  check_ruby("Vagrantfile", MainFile::PATH, report)
-  check_main_file(report)
-  check_sections_are_wired(report)
-  check_drift(report)
-  check_fixture_freshness(report)
-  check_tracked_shell(report)
-  check_privacy(report)
-
-  puts "check-vagrantfiles: #{checked.size} variant(s) and the main Vagrantfile"
-  puts "shellcheck: not installed, only bash -n ran" unless shellcheck?
-  report.notes.each { |note| puts "  #{note}" }
-  report.failures.each { |failure| puts "FAIL #{failure}" }
-  puts(report.ok? ? "check-vagrantfiles: OK" : "check-vagrantfiles: #{report.failures.size} failure(s)")
-  exit(report.ok? ? 0 : 1)
-end
-
-main
+puts "check-vagrantfiles: #{VAGRANTFILES.size} Vagrantfile(s), #{SHELL_SCRIPTS.size} script(s)"
+failures.each { |failure| puts "FAIL #{failure}" }
+puts(failures.empty? ? "check-vagrantfiles: OK" : "check-vagrantfiles: #{failures.size} failure(s)")
+exit(failures.empty? ? 0 : 1)

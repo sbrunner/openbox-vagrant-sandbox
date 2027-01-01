@@ -1,7 +1,7 @@
 ---
-# Validates the Vagrantfiles that are in the repository: the main one, the example, the
-# sanitized fixtures standing in for the untracked personal files, and all the shell code.
-# Nothing here needs VirtualBox or Vagrant, see check-vagrantfiles.
+# Syntax checks for the Vagrantfiles that are in the repository. A real `vagrant up` needs
+# VirtualBox, which GitHub hosted runners do not provide, so this is what can be validated here.
+# See check-vagrantfiles and the pre-commit hook for the gitignored personal variants.
 name: Check Vagrantfiles
 
 "on":

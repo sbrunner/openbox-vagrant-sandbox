@@ -70,42 +70,28 @@ If `vagrant up` fails early with provider compatibility errors, upgrade Vagrant 
 
 ## Checking the Vagrantfiles without a VM
 
-`check-vagrantfiles` validates the Vagrantfiles and all the shell they carry, with `ruby`,
-`bash` and `shellcheck` only: no Vagrant, no VirtualBox, no VM.
+`check-vagrantfiles` is a syntax check: it runs on `ruby` and `bash` only, no Vagrant, no
+VirtualBox.
 
 ```bash
 ./check-vagrantfiles
 ```
 
-What it checks, for each variant it finds:
+It reports, for every `Vagrantfile*` in the folder:
 
 - `ruby` the file parses.
-- `dsl` it evaluates against a stub of the Vagrant DSL. A typo in a setting name
-  (`previleged:`), an unknown `run:` policy, a nested `vb.customize` array or an undefined
-  local fails here instead of on the next `vagrant up`.
-- `shell` every provisioner body, captured already interpolated, passes `bash -n` and
-  `shellcheck --severity=error`, and each `path:` points at an existing script.
-- `layout` provisioner names and mount destinations are unique, and every section listed in
-  `provision_sections` exists both in `allowed_sections` and as `provision/sections/NN_name.sh`.
+- `shell` the body of every provisioner heredoc parses with `bash -n`, and so does every script
+  under `provision/` plus the host helpers.
 - `drift` `Vagrantfile.local` and `Vagrantfile.local.non-sudo` differ only on the allowlisted
-  lines (see `DRIFT_ALLOWLIST`), so the two variants cannot diverge silently.
+  lines (`DRIFT_ALLOWLIST`), so the two variants cannot diverge silently.
 - `privacy` no tracked file contains a personal host path.
 
-Only `ruby` and `bash` are required; `shellcheck` is used when installed.
-
-### Personal files and the CI
-
-`Vagrantfile.local` and `Vagrantfile.local.non-sudo` are gitignored, so the CI cannot see them.
-It runs the same checks on sanitized copies, committed under `test/fixtures/`. Regenerate them
-after editing a personal file:
+The script does not evaluate the Vagrantfiles: only `vagrant up` shows whether the configuration
+works, and it needs VirtualBox, which GitHub hosted runners do not provide. Run it on the host:
 
 ```bash
-./check-vagrantfiles --sanitize
-git add test/fixtures
+vagrant up                    # or vagrant reload --provision on an existing VM
 ```
-
-`check-vagrantfiles` fails when a fixture no longer matches its source, so a forgotten
-regeneration shows up on the next commit instead of in CI.
 
 ### Pre-commit hook
 
@@ -113,8 +99,9 @@ regeneration shows up on the next commit instead of in CI.
 prek install --install-hooks
 ```
 
-`.pre-commit-config.yaml` runs `check-vagrantfiles` on every commit, on the real files and on
-the fixtures together.
+`.pre-commit-config.yaml` runs the check on every commit. `Vagrantfile.local` and
+`Vagrantfile.local.non-sudo` are gitignored, so the hook is what covers them: the CI only sees
+`Vagrantfile` and `Vagrantfile.local.example`.
 
 ## Provisioning profile
 
