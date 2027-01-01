@@ -11,7 +11,7 @@
 # unrestricted only on a never-provisioned VM: if this script reports a sudo
 # refusal, the VM has already completed provisioning and needs nothing here.
 # Re-run vagrant up afterwards.
-set -euo pipefail
+set -xeuo pipefail
 
 # First argument: the project folder (defaults to the script's own directory).
 project_dir="${1:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
