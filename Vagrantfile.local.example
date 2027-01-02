@@ -1,5 +1,6 @@
 # Copy this file to Vagrantfile.local and customize for your machine.
-# Vagrantfile.local is gitignored so you can keep personal paths private.
+# The repository also tracks the author's own Vagrantfile.local, and its non-sudo variant, so that
+# the CI checks a real configuration instead of a hand written sample.
 
 # Optional per-environment VM sizing
 # vm_cpus = "4"

@@ -2,10 +2,6 @@
 .vagrant*/
 *.box
 
-# Personal mounts and host paths: only their sanitized copies under test/fixtures are tracked
-Vagrantfile.local
-Vagrantfile.local.non-sudo
-
 # Logs and temporary files
 *.log
 *.tmp

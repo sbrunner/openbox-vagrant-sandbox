@@ -6,7 +6,7 @@ Base box: `bento/ubuntu-26.04` (VirtualBox provider).
 
 VirtualBox VM name/hostname are auto-derived from the folder name and path, so multiple worktrees do not collide.
 
-For additional host project mounts, use an untracked `Vagrantfile.local` with explicit allowlisted paths.
+For additional host project mounts, use your own `Vagrantfile.local` with explicit allowlisted paths.
 
 ## Requirements
 
@@ -86,7 +86,8 @@ It reports, for every `Vagrantfile*` in the folder:
   under `provision/` plus the host helpers.
 - `drift` `Vagrantfile.local` and `Vagrantfile.local.non-sudo` differ only on the allowlisted
   lines (`DRIFT_ALLOWLIST`), so the two variants cannot diverge silently.
-- `privacy` no tracked file contains a personal host path.
+- `privacy` no shared file (`README.md`, `provision/**`, the example) contains a personal host path.
+  `Vagrantfile.local` and its variant are the exception: they are the real machine configuration.
 
 The script does not evaluate the Vagrantfiles: only `vagrant up` shows whether the configuration
 works, and it needs VirtualBox, which GitHub hosted runners do not provide.
@@ -127,9 +128,9 @@ what catches the scripts that only work once.
 prek install --install-hooks
 ```
 
-`.pre-commit-config.yaml` runs the check on every commit. `Vagrantfile.local` and
-`Vagrantfile.local.non-sudo` are gitignored, so the hook is what covers them: the CI only sees
-`Vagrantfile` and `Vagrantfile.local.example`.
+`.pre-commit-config.yaml` runs the check on every commit, before you wait for CI. `Vagrantfile.local`
+and `Vagrantfile.local.non-sudo` are tracked, so the CI runs the same checks on them, including the
+drift rule between the two.
 
 ## Provisioning profile
 
@@ -272,7 +273,8 @@ cd ../openbox-sandbox-web && git fetch origin && git rebase origin/master
 
 ## Additional project mounts (recommended pattern)
 
-Keep personal mounts in `Vagrantfile.local` (not tracked by git).
+Keep your mounts in `Vagrantfile.local`. This repository tracks the author's, which is what the CI
+checks; start from the example for your own machine.
 
 ```bash
 cp Vagrantfile.local.example Vagrantfile.local

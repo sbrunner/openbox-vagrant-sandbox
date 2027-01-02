@@ -1,7 +1,7 @@
 ---
-# Syntax checks for the Vagrantfiles that are in the repository. A real `vagrant up` needs
-# VirtualBox, which GitHub hosted runners do not provide, so this is what can be validated here.
-# See check-vagrantfiles and the pre-commit hook for the gitignored personal variants.
+# Syntax checks for the Vagrantfiles: the main one, the example, and the two tracked variants of
+# the author's configuration. A real `vagrant up` needs VirtualBox, which GitHub hosted runners do
+# not provide, so this is what can be validated here; see test-vagrant for the VM test on a host.
 name: Check Vagrantfiles
 
 "on":
