@@ -68,7 +68,9 @@ vagrant status
 
 If `vagrant up` fails early with provider compatibility errors, upgrade Vagrant first and retry.
 
-## Checking the Vagrantfiles without a VM
+## Testing
+
+### Without a VM
 
 `check-vagrantfiles` is a syntax check: it runs on `ruby` and `bash` only, no Vagrant, no
 VirtualBox.
@@ -87,11 +89,32 @@ It reports, for every `Vagrantfile*` in the folder:
 - `privacy` no tracked file contains a personal host path.
 
 The script does not evaluate the Vagrantfiles: only `vagrant up` shows whether the configuration
-works, and it needs VirtualBox, which GitHub hosted runners do not provide. Run it on the host:
+works, and it needs VirtualBox, which GitHub hosted runners do not provide.
+
+### The real test, on the host
+
+`test-vagrant` boots a throwaway VM, checks what provisioning produced and destroys it. Run it on
+the host:
 
 ```bash
-vagrant up                    # or vagrant reload --provision on an existing VM
+./test-vagrant                    # boot, assert, re-provision, destroy
+./test-vagrant --quick            # boot without provisioning: minutes instead of tens
+./test-vagrant --dirty            # test the working tree instead of HEAD
+./test-vagrant --keep             # leave the VM for inspection
+./test-vagrant --sections=base,python
 ```
+
+It cannot touch a running VM: the repository is checked out in its own git worktree
+(`~/workspace-ai/worktrees/<repo>-selftest`, override with `SELFTEST_WORKTREE`), so its `.vagrant`
+state, SSH key and VirtualBox registration are separate, and `Vagrantfile.local` comes from
+`Vagrantfile.local.example`, so no personal host folder is mounted. It refuses to start when the
+worktree path or a VM of that name already exists, and it cleans up from an exit trap, including on
+failure.
+
+The assertions are the cheap parts of provisioning: `python3`, `node`, `npm`, `git`, `/opt/provision`
+mounted, `/vagrant` not mounted, the clock synchronized, `vagrant`'s UID matching the host after the
+user mapping reboot, and a writable home. Then a second `vagrant provision` has to succeed, which is
+what catches the scripts that only work once.
 
 ### Pre-commit hook
 

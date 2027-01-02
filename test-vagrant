@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# Boots a throwaway sandbox VM, checks what provisioning produced, destroys it.
+#
+# It never touches an existing VM: the repository is checked out in its own git worktree, so the
+# .vagrant state, the SSH key and the VirtualBox VM belong to that folder alone, and the mounts
+# come from Vagrantfile.local.example, so no personal host folder is exposed to the test VM.
+#
+# Run this on the host, where Vagrant and VirtualBox live.
+#
+#   ./test-vagrant                 boot, assert, re-provision, destroy
+#   ./test-vagrant --quick         boot without provisioning, then destroy: minutes, not tens
+#   ./test-vagrant --dirty         test the working tree instead of HEAD
+#   ./test-vagrant --keep          leave the VM and the worktree behind for inspection
+#   ./test-vagrant --sections=base,python
+#
+# Environment:
+#   SELFTEST_WORKTREE  where to create the worktree
+#                      (default ~/workspace-ai/worktrees/<repo>-selftest)
+#   VBOXMANAGE         passed through to the Vagrantfile
+set -euo pipefail
+
+if ! command -v vagrant >/dev/null 2>&1; then
+  echo "test-vagrant: vagrant not found." >&2
+  echo "  This runs on the host: inside the sandbox VM there is no Vagrant and no VirtualBox." >&2
+  exit 1
+fi
+
+quick=0
+keep=0
+dirty=0
+sections=""
+
+for arg in "$@"; do
+  case "$arg" in
+    --quick) quick=1 ;;
+    --keep) keep=1 ;;
+    --dirty) dirty=1 ;;
+    --sections=*)
+      sections="${arg#--sections=}"
+      if [[ ! "$sections" =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]]; then
+        echo "test-vagrant: --sections wants comma separated names, got $sections" >&2
+        exit 2
+      fi
+      ;;
+    --help | -h)
+      sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+      exit 0
+      ;;
+    *)
+      echo "test-vagrant: unknown argument $arg (see --help)" >&2
+      exit 2
+      ;;
+  esac
+done
+
+repo="$(git -C "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" rev-parse --show-toplevel)"
+worktree="${SELFTEST_WORKTREE:-$HOME/workspace-ai/worktrees/$(basename "$repo")-selftest}"
+
+# A reused path would mean reusing an existing VM's state: refuse instead of destroying it.
+if [[ -e "$worktree" ]]; then
+  echo "test-vagrant: $worktree already exists, remove it or set SELFTEST_WORKTREE" >&2
+  exit 1
+fi
+if git -C "$repo" worktree list --porcelain | grep -qF "worktree $worktree"; then
+  echo "test-vagrant: $worktree is still registered in $repo, run git worktree prune" >&2
+  exit 1
+fi
+
+ref="HEAD"
+if [[ $dirty -eq 1 ]]; then
+  # Stash objects are not part of the stash list: the working tree is snapshotted without being
+  # touched, and the garbage collector drops the commit afterwards.
+  ref="$(git -C "$repo" stash create)"
+  ref="${ref:-HEAD}"
+fi
+
+vm_name="sandbox-selftest-$(basename "$worktree")"
+vboxmanage="${VBOXMANAGE:-VBoxManage}"
+if command -v "$vboxmanage" >/dev/null 2>&1 && "$vboxmanage" list vms 2>/dev/null | grep -qF "\"$vm_name\""; then
+  echo "test-vagrant: a VM named $vm_name already exists, destroy it first" >&2
+  exit 1
+fi
+export VM_NAME="$vm_name"
+
+cleanup() {
+  local status=$?
+  cd "$worktree" 2>/dev/null || return "$status"
+  # Messages on stderr: this runs while stdout may be a closed pipe, and it must not die half
+  # way through leaving a VM and a worktree behind.
+  if [[ $keep -eq 0 ]]; then
+    echo "--- destroying $vm_name" >&2
+    vagrant destroy --force || echo "test-vagrant: vagrant destroy failed, check VBoxManage list vms" >&2
+    git -C "$repo" worktree remove --force "$worktree" || echo "test-vagrant: worktree remove failed: $worktree" >&2
+  else
+    echo "--- kept: VM $vm_name in $worktree (git worktree remove --force '$worktree' when done)" >&2
+  fi
+  return "$status"
+}
+trap cleanup EXIT
+
+echo "--- worktree $worktree at $(git -C "$repo" rev-parse --short "$ref")"
+git -C "$repo" worktree add --detach "$worktree" "$ref" >/dev/null
+cd "$worktree"
+
+cp Vagrantfile.local.example Vagrantfile.local
+if [[ -n "$sections" ]]; then
+  # base,python becomes "base","python" for the Ruby array.
+  printf '\nprovision_sections = ["%s"]\n' "${sections//,/\",\"}" >>Vagrantfile.local
+fi
+
+log="$worktree/selftest.log"
+echo "--- vagrant up (log: $log)"
+if [[ $quick -eq 1 ]]; then
+  vagrant up --no-provision 2>&1 | tee "$log"
+else
+  vagrant up 2>&1 | tee "$log"
+fi
+
+failures=0
+
+check() {
+  local label="$1" command="$2" out
+  if out="$(vagrant ssh -c "$command" 2>&1)"; then
+    echo "ok       $label${out:+: ${out:0:70}}"
+  else
+    echo "FAILED   $label: ${out:0:120}"
+    failures=$((failures + 1))
+  fi
+}
+
+echo "--- checks inside the VM"
+if [[ $quick -eq 1 ]]; then
+  # Without provisioning most tools are absent by design: quick mode only proves the box boots
+  # and that Vagrant can reach it.
+  check "ssh reachable" "true"
+else
+  check "python3" "command -v python3 && python3 --version"
+  check "node" "command -v node && node --version"
+  check "npm" "command -v npm && npm --version"
+  check "git" "git --version"
+  check "/opt/provision mounted" "test -d /opt/provision"
+  check "/vagrant not mounted" "! test -e /vagrant"
+  check "time synchronized" "test \$(timedatectl show -p NTPSynchronized --value) = yes"
+  check "vagrant uid matches host" "test \$(id -u vagrant) = $(id -u)"
+  check "vagrant can write its home" "touch /home/vagrant/.selftest && rm /home/vagrant/.selftest"
+  if [[ -z "$sections" || "$sections" == *opencode* ]]; then
+    # vagrant ssh lands on the vagrant user; its PATH comes from .bashrc, which the provisioning
+    # writes, so fall back to the install location instead of assuming a login shell.
+    check "opencode" "command -v opencode || test -x /home/vagrant/.opencode/bin/opencode"
+  fi
+
+  # The provisioners run on every up: a second pass is what catches the ones that only work once.
+  echo "--- vagrant provision (idempotence)"
+  if vagrant provision 2>&1 | tee -a "$log"; then
+    echo "ok       re-provision"
+  else
+    echo "FAILED   re-provision: the scripts are not idempotent"
+    failures=$((failures + 1))
+  fi
+fi
+
+echo "--- test-vagrant: $failures failure(s)"
+exit "$failures"
