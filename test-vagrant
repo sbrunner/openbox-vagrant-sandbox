@@ -89,7 +89,9 @@ cleanup() {
   # way through leaving a VM and a worktree behind.
   if [[ $keep -eq 0 ]]; then
     echo "--- destroying $vm_name" >&2
-    vagrant destroy --force || echo "test-vagrant: vagrant destroy failed, check VBoxManage list vms" >&2
+    # Output to the log, never to stdout: a closed pipe would kill vagrant destroy mid-command and
+    # leave the VM behind.
+    vagrant destroy --force >>"${log:-/dev/stderr}" 2>&1 || echo "test-vagrant: vagrant destroy failed, check VBoxManage list vms" >&2
     git -C "$repo" worktree remove --force "$worktree" || echo "test-vagrant: worktree remove failed: $worktree" >&2
   else
     echo "--- kept: VM $vm_name in $worktree (git worktree remove --force '$worktree' when done)" >&2
