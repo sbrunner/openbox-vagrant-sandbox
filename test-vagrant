@@ -1,168 +1,253 @@
-#!/usr/bin/env bash
-# Boots a throwaway sandbox VM, checks what provisioning produced, destroys it.
-#
-# It never touches an existing VM: the repository is checked out in its own git worktree, so the
-# .vagrant state, the SSH key and the VirtualBox VM belong to that folder alone, and the mounts
-# come from Vagrantfile.local.example, so no personal host folder is exposed to the test VM.
-#
-# Run this on the host, where Vagrant and VirtualBox live.
-#
-#   ./test-vagrant                 boot, assert, re-provision, destroy
-#   ./test-vagrant --quick         boot without provisioning, then destroy: minutes, not tens
-#   ./test-vagrant --dirty         test the working tree instead of HEAD
-#   ./test-vagrant --keep          leave the VM and the worktree behind for inspection
-#   ./test-vagrant --sections=base,python
-#
-# Environment:
-#   SELFTEST_WORKTREE  where to create the worktree
-#                      (default ~/workspace-ai/worktrees/<repo>-selftest)
-#   VBOXMANAGE         passed through to the Vagrantfile
-set -euo pipefail
+#!/usr/bin/env python3
+"""Boot a throwaway sandbox VM, check what provisioning produced, destroy it.
 
-if ! command -v vagrant >/dev/null 2>&1; then
-  echo "test-vagrant: vagrant not found." >&2
-  echo "  This runs on the host: inside the sandbox VM there is no Vagrant and no VirtualBox." >&2
-  exit 1
-fi
+The repository is checked out in its own git worktree, so nothing here can touch a running VM: the
+.vagrant state, the SSH key and the VirtualBox registration belong to that folder, and the mounts
+come from Vagrantfile.local.example, so no personal host folder is exposed to the test VM.
 
-quick=0
-keep=0
-dirty=0
-sections=""
+Run this on the host, where Vagrant and VirtualBox live.
 
-for arg in "$@"; do
-  case "$arg" in
-    --quick) quick=1 ;;
-    --keep) keep=1 ;;
-    --dirty) dirty=1 ;;
-    --sections=*)
-      sections="${arg#--sections=}"
-      if [[ ! "$sections" =~ ^[a-z][a-z0-9_]*(,[a-z][a-z0-9_]*)*$ ]]; then
-        echo "test-vagrant: --sections wants comma separated names, got $sections" >&2
-        exit 2
-      fi
-      ;;
-    --help | -h)
-      sed -n '3,26p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
-      exit 0
-      ;;
-    *)
-      echo "test-vagrant: unknown argument $arg (see --help)" >&2
-      exit 2
-      ;;
-  esac
-done
+    ./test-vagrant                    boot, assert, re-provision, destroy
+    ./test-vagrant --quick            boot without provisioning: minutes instead of tens
+    ./test-vagrant --dirty            test the tracked modifications, not just HEAD
+    ./test-vagrant --keep             leave the VM and the worktree behind for inspection
+    ./test-vagrant --sections=base,python
 
-repo="$(git -C "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)" rev-parse --show-toplevel)"
-worktree="${SELFTEST_WORKTREE:-$HOME/workspace-ai/worktrees/$(basename "$repo")-selftest}"
+Exit status is the number of failed steps.
+"""
 
-# A reused path would mean reusing an existing VM's state: refuse instead of destroying it.
-if [[ -e "$worktree" ]]; then
-  echo "test-vagrant: $worktree already exists, remove it or set SELFTEST_WORKTREE" >&2
-  exit 1
-fi
-if git -C "$repo" worktree list --porcelain | grep -qF "worktree $worktree"; then
-  echo "test-vagrant: $worktree is still registered in $repo, run git worktree prune" >&2
-  exit 1
-fi
+from __future__ import annotations
 
-ref="HEAD"
-if [[ $dirty -eq 1 ]]; then
-  # git stash create only writes objects: the worktree, the index and the stash list stay as they
-  # are. An empty result means nothing is modified, so HEAD is the working tree; a failure (a
-  # conflicted index) stops here with git's own message.
-  # Deliberately without -u: it would sweep .vagrant/, gigabytes of VM state and the box private
-  # key, into the object store, and this test mounts nothing of the host in the first place.
-  ref="$(git -C "$repo" stash create)"
-  ref="${ref:-HEAD}"
-fi
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+from contextlib import suppress
+from pathlib import Path
 
-vm_name="sandbox-selftest-$(basename "$worktree")"
-vboxmanage="${VBOXMANAGE:-VBoxManage}"
-if command -v "$vboxmanage" >/dev/null 2>&1 && "$vboxmanage" list vms 2>/dev/null | grep -qF "\"$vm_name\""; then
-  echo "test-vagrant: a VM named $vm_name already exists, destroy it first" >&2
-  exit 1
-fi
-export VM_NAME="$vm_name"
+REPO = Path(__file__).resolve().parent
+EXAMPLE = REPO / "Vagrantfile.local.example"
+MAIN_VAGRANTFILE = REPO / "Vagrantfile"
 
-cleanup() {
-  local status=$?
-  cd "$worktree" 2>/dev/null || return "$status"
-  # Messages on stderr: this runs while stdout may be a closed pipe, and it must not die half
-  # way through leaving a VM and a worktree behind.
-  if [[ $keep -eq 0 ]]; then
-    echo "--- destroying $vm_name" >&2
-    # Output to the log, never to stdout: a closed pipe would kill vagrant destroy mid-command and
-    # leave the VM behind.
-    vagrant destroy --force >>"${log:-/dev/stderr}" 2>&1 || echo "test-vagrant: vagrant destroy failed, check VBoxManage list vms" >&2
-    git -C "$repo" worktree remove --force "$worktree" || echo "test-vagrant: worktree remove failed: $worktree" >&2
-  else
-    echo "--- kept: VM $vm_name in $worktree (git worktree remove --force '$worktree' when done)" >&2
-  fi
-  return "$status"
-}
-trap cleanup EXIT
 
-echo "--- worktree $worktree at $(git -C "$repo" rev-parse --short "$ref")"
-git -C "$repo" worktree add --detach "$worktree" "$ref" >/dev/null
-cd "$worktree"
+def run(args: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    """Run a command, capture its combined output, and never raise on a failure status."""
+    return subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, check=False)
 
-cp Vagrantfile.local.example Vagrantfile.local
-if [[ -n "$sections" ]]; then
-  # base,python becomes "base","python" for the Ruby array.
-  printf '\nprovision_sections = ["%s"]\n' "${sections//,/\",\"}" >>Vagrantfile.local
-fi
 
-log="$worktree/selftest.log"
-echo "--- vagrant up (log: $log)"
-if [[ $quick -eq 1 ]]; then
-  vagrant up --no-provision 2>&1 | tee "$log"
-else
-  vagrant up 2>&1 | tee "$log"
-fi
+def allowed_sections() -> list[str]:
+    """The provision sections the main Vagrantfile accepts, read from the file itself."""
+    match = re.search(r"allowed_sections\s*=\s*\[([^\]]+)\]", MAIN_VAGRANTFILE.read_text(encoding="utf-8"))
+    if match is None:
+        raise SystemExit(f"test-vagrant: no allowed_sections list in {MAIN_VAGRANTFILE}")
+    return re.findall(r'"([^"]+)"', match.group(1))
 
-failures=0
 
-check() {
-  local label="$1" command="$2" out
-  if out="$(vagrant ssh -c "$command" 2>&1)"; then
-    echo "ok       $label${out:+: ${out:0:70}}"
-  else
-    echo "FAILED   $label: ${out:0:120}"
-    failures=$((failures + 1))
-  fi
-}
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """Read the command line."""
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--quick", action="store_true", help="boot without provisioning, then destroy")
+    parser.add_argument("--dirty", action="store_true", help="test the tracked modifications instead of HEAD")
+    parser.add_argument("--keep", action="store_true", help="leave the VM and the worktree behind")
+    parser.add_argument("--sections", metavar="LIST", help=f"comma separated sections: {', '.join(allowed_sections())}")
+    parser.add_argument(
+        "--worktree",
+        default=os.environ.get("SELFTEST_WORKTREE", str(Path.home() / "workspace-ai" / "worktrees" / f"{REPO.name}-selftest")),
+        help="where to create the worktree",
+    )
+    return parser.parse_args(argv)
 
-echo "--- checks inside the VM"
-if [[ $quick -eq 1 ]]; then
-  # Without provisioning most tools are absent by design: quick mode only proves the box boots
-  # and that Vagrant can reach it.
-  check "ssh reachable" "true"
-else
-  check "python3" "command -v python3 && python3 --version"
-  check "node" "command -v node && node --version"
-  check "npm" "command -v npm && npm --version"
-  check "git" "git --version"
-  check "/opt/provision mounted" "test -d /opt/provision"
-  check "/vagrant not mounted" "! test -e /vagrant"
-  check "time synchronized" "test \$(timedatectl show -p NTPSynchronized --value) = yes"
-  check "vagrant uid matches host" "test \$(id -u vagrant) = $(id -u)"
-  check "vagrant can write its home" "touch /home/vagrant/.selftest && rm /home/vagrant/.selftest"
-  if [[ -z "$sections" || "$sections" == *opencode* ]]; then
-    # vagrant ssh lands on the vagrant user; its PATH comes from .bashrc, which the provisioning
-    # writes, so fall back to the install location instead of assuming a login shell.
-    check "opencode" "command -v opencode || test -x /home/vagrant/.opencode/bin/opencode"
-  fi
 
-  # The provisioners run on every up: a second pass is what catches the ones that only work once.
-  echo "--- vagrant provision (idempotence)"
-  if vagrant provision 2>&1 | tee -a "$log"; then
-    echo "ok       re-provision"
-  else
-    echo "FAILED   re-provision: the scripts are not idempotent"
-    failures=$((failures + 1))
-  fi
-fi
+def resolve_ref(dirty: bool) -> str:
+    """Pick the commit to test: HEAD, or a snapshot of the working tree.
 
-echo "--- test-vagrant: $failures failure(s)"
-exit "$failures"
+    git stash create only writes objects: the worktree, the index and the stash list stay as they
+    are. An empty result means nothing is modified, so HEAD is the working tree. Deliberately
+    without -u: it would sweep .vagrant/, gigabytes of VM state and the box private key, into the
+    object store, and this test mounts nothing of the host in the first place.
+    """
+    if not dirty:
+        return "HEAD"
+    result = run(["git", "stash", "create"], cwd=REPO)
+    if result.returncode != 0:
+        raise SystemExit(f"test-vagrant: cannot snapshot the working tree: {(result.stdout + result.stderr).strip()}")
+    return result.stdout.strip() or "HEAD"
+
+
+def guard(worktree: Path, vm_name: str) -> None:
+    """Refuse to start on top of an existing worktree or VM, instead of destroying them."""
+    if worktree.exists():
+        raise SystemExit(f"test-vagrant: {worktree} already exists, remove it or use --worktree")
+    if f"worktree {worktree}" in run(["git", "worktree", "list", "--porcelain"], cwd=REPO).stdout:
+        raise SystemExit(f"test-vagrant: {worktree} is still registered, run git worktree prune")
+    vboxmanage = os.environ.get("VBOXMANAGE", "VBoxManage")
+    if shutil.which(vboxmanage) and f'"{vm_name}"' in run([vboxmanage, "list", "vms"]).stdout:
+        raise SystemExit(f"test-vagrant: a VM named {vm_name} already exists, destroy it first")
+
+
+class Sandbox:
+    """A git worktree, the VM built from it, and the checks run inside it."""
+
+    def __init__(self, worktree: Path, ref: str, keep: bool, quick: bool, sections: str | None) -> None:
+        self.worktree = worktree
+        self.ref = ref
+        self.keep = keep
+        self.quick = quick
+        self.sections = sections.split(",") if sections else None
+        # The log sits next to the worktree, not inside it: it has to survive the cleanup, which is
+        # exactly when it is worth reading.
+        self.log = worktree.with_suffix(".log")
+        self.env = {**os.environ, "VM_NAME": f"sandbox-selftest-{worktree.name}"}
+        self.failures: list[str] = []
+        self.checks = 0
+
+    def command(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run one short Vagrant command against this sandbox, appending its transcript to the log."""
+        result = run(args, cwd=self.worktree, env=self.env)
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write(f"$ {' '.join(args)}\n{result.stdout}{result.stderr}\n")
+        return result
+
+    def stream(self, args: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run a long Vagrant command, echoing its output while it runs and logging it.
+
+        A boot takes tens of minutes: buffering it until the end would look like a hang.
+        """
+        with self.log.open("a", encoding="utf-8") as handle:
+            handle.write(f"$ {' '.join(args)}\n")
+            process = subprocess.Popen(
+                args, cwd=self.worktree, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+            )
+            assert process.stdout is not None
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                handle.write(line)
+            return subprocess.CompletedProcess(args, process.wait(), stdout="", stderr="")
+
+    def create(self) -> None:
+        """Check the revision out in a worktree, with the example file as its Vagrantfile.local."""
+        create = run(["git", "worktree", "add", "--detach", str(self.worktree), self.ref], cwd=REPO)
+        if create.returncode != 0:
+            raise SystemExit(f"test-vagrant: git worktree add failed: {(create.stdout + create.stderr).strip()}")
+        local = self.worktree / "Vagrantfile.local"
+        shutil.copy(EXAMPLE, local)
+        if self.sections:
+            quoted = ", ".join(f'"{name}"' for name in self.sections)
+            with local.open("a", encoding="utf-8") as handle:
+                handle.write(f"\nprovision_sections = [{quoted}]\n")
+        self.log.parent.mkdir(parents=True, exist_ok=True)
+        self.log.write_text("", encoding="utf-8")
+
+    def guest_checks(self) -> list[tuple[str, str]]:
+        """Label and command of everything provisioning is expected to have produced."""
+        checks = [
+            ("python3", "command -v python3 && python3 --version"),
+            ("node", "command -v node && node --version"),
+            ("npm", "command -v npm && npm --version"),
+            ("git", "git --version"),
+            ("/opt/provision mounted", "test -d /opt/provision"),
+            ("/vagrant not mounted", "! test -e /vagrant"),
+            ("time synchronized", "test $(timedatectl show -p NTPSynchronized --value) = yes"),
+            # The user mapping provisioner reboots the VM to give vagrant the host identity.
+            ("vagrant uid matches host", f"test $(id -u vagrant) = {os.getuid()}"),
+            ("vagrant can write its home", "touch /home/vagrant/.selftest && rm /home/vagrant/.selftest"),
+        ]
+        if self.sections is None or "opencode" in self.sections:
+            # vagrant ssh lands on the vagrant user, whose PATH comes from the .bashrc that
+            # provisioning writes, so fall back to the install location.
+            checks.append(("opencode", "command -v opencode || test -x /home/vagrant/.opencode/bin/opencode"))
+        return checks
+
+    def assert_in_guest(self, label: str, command: str) -> None:
+        """Run one check in the guest and record its outcome."""
+        self.checks += 1
+        result = self.command(["vagrant", "ssh", "-c", command])
+        output = (result.stdout + result.stderr).strip()
+        if result.returncode == 0:
+            print(f"ok       {label}: {output[:70]}")
+        else:
+            print(f"FAILED   {label}: {output[:120]}")
+            self.failures.append(label)
+
+    def execute(self) -> None:
+        """Boot, check the result, then provision a second time to prove the scripts are idempotent."""
+        up = self.stream(["vagrant", "up", "--no-provision"] if self.quick else ["vagrant", "up"])
+        if up.returncode != 0:
+            print(f"FAILED   vagrant up (see {self.log})")
+            self.failures.append("vagrant up")
+            return
+        if self.quick:
+            # Without provisioning the tools are absent by design: quick mode only proves the box
+            # booted and that Vagrant can reach it.
+            self.assert_in_guest("ssh reachable", "true")
+            return
+        for label, command in self.guest_checks():
+            self.assert_in_guest(label, command)
+        if self.command(["vagrant", "provision"]).returncode == 0:
+            print("ok       re-provision")
+        else:
+            print("FAILED   re-provision: the scripts are not idempotent")
+            self.failures.append("vagrant provision")
+
+    def destroy(self) -> None:
+        """Remove the VM and the worktree.
+
+        The output of the destroy goes to the log, never to stdout: a closed pipe must not be able
+        to kill the cleanup and leave a VM behind.
+        """
+        if self.keep:
+            print(f"--- kept: VM {self.env['VM_NAME']} in {self.worktree}", file=sys.stderr)
+            print(f"--- remove it with: (cd {self.worktree} && vagrant destroy --force) && git worktree remove --force {self.worktree}", file=sys.stderr)
+            return
+        if self.worktree.is_dir():
+            with self.log.open("a", encoding="utf-8") as handle:
+                print(f"--- destroying {self.env['VM_NAME']}", file=sys.stderr)
+                if subprocess.run(["vagrant", "destroy", "--force"], cwd=self.worktree, env=self.env, stdout=handle, stderr=handle, check=False).returncode != 0:
+                    print("test-vagrant: vagrant destroy failed, check VBoxManage list vms", file=sys.stderr)
+            removed = run(["git", "worktree", "remove", "--force", str(self.worktree)], cwd=REPO)
+            if removed.returncode != 0:
+                print(f"test-vagrant: worktree remove failed: {removed.stderr.strip()}", file=sys.stderr)
+
+
+def main(argv: list[str]) -> int:
+    """Run the sandbox test and report."""
+    if shutil.which("vagrant") is None:
+        print("test-vagrant: vagrant not found.\n  This runs on the host: inside the sandbox VM there is no Vagrant and no VirtualBox.", file=sys.stderr)
+        return 1
+    options = parse_args(argv)
+    if options.sections:
+        unknown = [name for name in options.sections.split(",") if name not in allowed_sections()]
+        if unknown:
+            print(f"test-vagrant: unknown section(s) {', '.join(unknown)}", file=sys.stderr)
+            return 2
+    worktree = Path(options.worktree).expanduser().resolve()
+    vm_name = f"sandbox-selftest-{worktree.name}"
+    guard(worktree, vm_name)
+
+    ref = resolve_ref(options.dirty)
+    print(f"--- worktree {worktree} at {run(['git', 'rev-parse', '--short', ref], cwd=REPO).stdout.strip() or ref}")
+    sandbox = Sandbox(worktree, ref, options.keep, options.quick, options.sections)
+    try:
+        sandbox.create()
+        sandbox.execute()
+    finally:
+        with suppress(BrokenPipeError):
+            sys.stdout.flush()  # keep the cleanup messages ordered with the report when stdout is a pipe
+        sandbox.destroy()
+    print(f"--- test-vagrant: {len(sandbox.failures)} failure(s), {sandbox.checks} check(s) run, log {sandbox.log}")
+    for failure in sandbox.failures:
+        print(f"  failed: {failure}")
+    return len(sandbox.failures)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:
+        # stdout was closed by the consumer (a head, a grep -m1): the cleanup already ran, and
+        # pointing stdout at the void keeps the interpreter from complaining on exit.
+        with suppress(OSError):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(1)

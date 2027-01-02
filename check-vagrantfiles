@@ -10,25 +10,29 @@
 #
 # Nothing is evaluated: only a `vagrant up` tells whether the configuration works, and it needs
 # VirtualBox, so it cannot run on a GitHub hosted runner. This script is what can be checked in
-# seconds, before and without the VM. The personal Vagrantfile.local files are gitignored: the
-# hook runs them, the CI runs whatever is present.
+# seconds, before and without the VM. For the real thing, see test-vagrant.
 
 require "tempfile"
 
 ROOT = File.expand_path(__dir__)
 VAGRANTFILES = Dir.glob(File.join(ROOT, "Vagrantfile*")).sort
 SHELL_SCRIPTS = Dir.glob(File.join(ROOT, "provision/**/*.sh")) +
-                %w[bootstrap-root-ssh fix-bento-nvram test-vagrant].map { |name| File.join(ROOT, name) }
+                %w[bootstrap-root-ssh fix-bento-nvram].map { |name| File.join(ROOT, name) }
 # Ruby that is not a Vagrantfile: syntax only, its string literals are not provisioners.
 RUBY_SCRIPTS = %w[check-vagrantfiles].map { |name| File.join(ROOT, name) }
+# Python scripts of the repository.
+PY_SCRIPTS = %w[test-vagrant].map { |name| File.join(ROOT, name) }
 
 # The non-sudo variant only uncomments the root SSH login. Widen the list only for a difference
 # that is intended and permanent.
 DRIFT_ALLOWLIST = [/\A\s*#?\s*config\.ssh\.username = "root"\z/].freeze
 DRIFT_PAIR = ["Vagrantfile.local", "Vagrantfile.local.non-sudo"].freeze
 
-# Host names and paths that must never reach a tracked file.
+# Host names and paths that must not appear in the shared documentation. Vagrantfile.local and its
+# non-sudo variant are the developer's own configuration, tracked because that is the point of them,
+# and they are excluded from this scan.
 PERSONAL_MARKERS = %w[sbrunner Stéphane Laetitia].freeze
+PERSONAL_SCAN_EXCLUDE = %w[Vagrantfile.local Vagrantfile.local.non-sudo].freeze
 
 def run(argv)
   [IO.popen(argv, err: %i[child out], &:read), $?]
@@ -42,10 +46,19 @@ def bash_ok?(path)
   run(["bash", "-n", path]).last.success?
 end
 
-# ruby prints the file name once before the diagnostic, which repeats it.
+# ruby and python print the file name once before the diagnostic, which repeats it.
 def parse_ruby(file, failures)
   output, status = run(["ruby", "-c", file])
   failures << "ruby #{name(file)}: #{output.lines.first.to_s.delete_prefix("#{file}: ").strip}" unless status.success?
+end
+
+# compile() reports the syntax error without writing anything, unlike py_compile which always
+# produces a __pycache__ entry.
+def parse_python(file, failures)
+  probe = "import sys; compile(open(sys.argv[1]).read(), sys.argv[1], " \
+          "\"exec\"); print(\"ok\", end=\"\")"
+  output, status = run(["python3", "-c", probe, file])
+  failures << "python #{name(file)}: #{output.strip.lines.last.to_s}" unless status.success?
 end
 
 # Bodies of the `inline: <<~SHELL` heredocs. Commented lines are skipped: a commented provisioner
@@ -82,6 +95,7 @@ def leaked_files
 
   output.split("\0").select do |file|
     next false if file == name(__FILE__) # this script lists the markers it searches for
+    next false if PERSONAL_SCAN_EXCLUDE.include?(file) # tracked on purpose, it is the config itself
 
     content = File.read(File.join(ROOT, file))
     content.lines.any? { |line| PERSONAL_MARKERS.any? { |marker| line.include?(marker) } }
@@ -114,6 +128,7 @@ VAGRANTFILES.each do |file|
 end
 
 RUBY_SCRIPTS.each { |file| parse_ruby(file, failures) if File.file?(file) }
+PY_SCRIPTS.each { |file| parse_python(file, failures) if File.file?(file) }
 SHELL_SCRIPTS.each { |file| failures << "shell #{name(file)}" if File.file?(file) && !bash_ok?(file) }
 
 unexpected = failures_of_drift
@@ -121,7 +136,8 @@ failures << "drift #{DRIFT_PAIR.join(" / ")}: unexpected lines #{unexpected.map(
 
 leaked_files.each { |file| failures << "privacy #{file} contains a personal host path" }
 
-puts "check-vagrantfiles: #{VAGRANTFILES.size} Vagrantfile(s), #{bodies} provisioner body(s), #{SHELL_SCRIPTS.size + RUBY_SCRIPTS.size} script(s)"
+puts "check-vagrantfiles: #{VAGRANTFILES.size} Vagrantfile(s), #{bodies} provisioner body(s), " \
+     "#{SHELL_SCRIPTS.size + RUBY_SCRIPTS.size + PY_SCRIPTS.size} script(s)"
 failures.each { |failure| puts "FAIL #{failure}" }
 puts(failures.empty? ? "check-vagrantfiles: OK" : "check-vagrantfiles: #{failures.size} failure(s)")
 exit(failures.empty? ? 0 : 1)
