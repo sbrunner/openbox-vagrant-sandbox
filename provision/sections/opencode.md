@@ -48,7 +48,7 @@ memory, no source rewrite). Only three areas are intentional breaking changes:
 
    Add `--sanitize` to strip sensitive transcript/file data. This is only needed
    for portable copies of important sessions: the data dir
-   (`~/.local/share/opencode`, host share `~/Documents Stéphane/ai/opencode`) is
+   (`~/.local/share/opencode`, mounted from a host share) is
    reused by V2 and is already backed up on the host. Rollback is
    `npm uninstall -g @opencode/cli && npm install -g opencode-ai@1.19.6`
    (`opencode uninstall` keeps config and sessions).

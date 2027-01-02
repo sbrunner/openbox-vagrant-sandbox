@@ -1,7 +1,6 @@
-# Vagrant state and artifacts
-.vagrant/
+# Vagrant state and artifacts (one folder per box version)
+.vagrant*/
 *.box
-Vagrantfile.local
 
 # Logs and temporary files
 *.log

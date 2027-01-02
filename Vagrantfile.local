@@ -1,0 +1,1008 @@
+# Start
+# vagrant up                              (first boot fails: "Authentication failure", root has no key yet)
+# ./bootstrap-root-ssh [<project-dir>]    (host script at the repo root, one-time root authorized_keys install)
+# vagrant up                              (now provisions, commuting as root)
+# vagrant ssh
+
+# fail back:
+# ssh -p 2222 vagrant@127.0.0.1 # from Vagrant UI
+# sudo mkdir -p /root/.ssh
+# sudo cp /home/vagrant/.ssh/authorized_keys /root/.ssh/authorized_keys
+# sudo chmod 700 /root/.ssh && sudo chmod 600 /root/.ssh/authorized_keys
+
+# To be root use:
+# vagrant ssh -- -t 'KEEP_ROOT_SHELL=1 bash -l'
+
+# The following things should not be possible for agents (vagant users):
+# - Run commands like 'sudo mount -o remount,rw <path>'
+# - Edit sudo configuration.
+# - Edit firewall configuration.
+# - Any command that can obtain more unauthorized privileges.
+
+# Optional per-environment VM sizing
+vm_cpus = "6"
+vm_memory = "8196"
+
+# Dedicated data disks: /tmp (5GB, port 1), /home/vagrant/.cache (20GB, port 2),
+# /home/vagrant/.npm (5GB, port 3) and /var/lib/docker-lv/containers (10GB, port 4) on
+# their own VDI files stored under the project's .vagrant directory (one set per VM, never
+# shared between projects). The system disk stays alone on port 0 of the box's boot disk
+# controller. The guest-side formatting and fstab wiring live in the "disk-mounts"
+# provisioner below.
+config.vm.provider "virtualbox" do |vb|
+  # The boot disk controller name changed with the base box release: the vbox
+  # section of the bento ubuntu-24.04 OVF declares a "SATA Controller", the
+  # ubuntu-26.04 one a "VirtIO Controller" (VirtioSCSI). Vagrant only accepts flat
+  # arrays in customize (no Proc), so resolve the name at Vagrantfile parse time:
+  # from the existing VM with showvminfo, or from the cached box.ovf of the box
+  # that is about to be imported. VirtioSCSI still exposes the disks as /dev/sdX
+  # in the guest, so the label-based lookup in disk-mounts is unaffected.
+  vboxmanage = ENV.fetch("VBOXMANAGE", "VBoxManage")
+  controller = nil
+
+  id_file = File.join(instance_dir, ".vagrant", "machines", "default", "virtualbox", "id")
+  if File.file?(id_file)
+    begin
+      info = IO.popen([vboxmanage, "showvminfo", File.read(id_file).strip, "--machinereadable"],
+                      err: File::NULL, &:read)
+      names = info.lines.filter_map { |line| line[/\A"?storagecontrollername\d+="(.+?)"\s*\z/, 1] }
+      controller = names.find { |name| name !~ /IDE|PIIX/i } || names.first
+    rescue StandardError
+      # Fall back to the box OVF below.
+    end
+  end
+
+  if controller.nil?
+    box = File.read(File.join(instance_dir, "Vagrantfile"))[/config\.vm\.box\s*=\s*"([^"]+)"/, 1]
+    if box
+      vagrant_home = File.expand_path(ENV.fetch("VAGRANT_HOME", File.join(Dir.home, ".vagrant.d")))
+      slug = box.gsub("/", "-VAGRANTSLASH-")
+      ovfs = Dir.glob(File.join(vagrant_home, "boxes", slug, "*", "virtualbox", "box.ovf")) +
+             Dir.glob(File.join(vagrant_home, "boxes", slug, "*", "*", "virtualbox", "box.ovf"))
+      ovf = ovfs.max_by { |path| File.mtime(path) }
+      if ovf
+        controller = File.read(ovf)
+                         .scan(/<StorageController name="([^"]+)"[^>]*type="([^"]+)"/)
+                         .find { |_name, type| !%w[PIIX3 PIIX4 ICH6].include?(type) }&.first
+      end
+    end
+  end
+
+  raise "Sandbox: could not determine the boot storage controller (no VM state file, no cached box.ovf for the configured box)" unless controller
+
+  {
+    "tmp-5g.vdi" => { size: 5120, port: 1 },
+    "cache-20g.vdi" => { size: 20480, port: 2 },
+    "npm-5g.vdi" => { size: 5120, port: 3 },
+    "docker-10g.vdi" => { size: 10240, port: 4 }
+  }.each do |name, spec|
+    path = File.join(instance_dir, ".vagrant", name)
+    vb.customize ["createmedium", "disk", "--filename", path, "--size", spec[:size], "--format", "VDI"] unless File.exist?(path)
+    vb.customize ["storageattach", :id, "--storagectl", controller,
+                  "--port", spec[:port], "--device", 0, "--type", "hdd", "--medium", path]
+  end
+end
+
+# Guest-side wiring of the four data disks: format, fstab, live migration. Idempotent
+# (no-op once all mounts are active). The fstab lines sit outside the VAGRANT block so
+# Vagrant's fstab rewrites keep them; at boot systemd mounts /tmp (local-fs) before the
+# _netdev vboxsf shares (remote-fs), so /tmp/host-files/* land on the new disk naturally.
+# Note: an fstab entry for /tmp overrides the vendor tmp.mount unit (the fstab generator
+# writes /run/systemd/generator/tmp.mount), so the data disk wins over the box's tmpfs.
+# The live switch moves the vboxsf shares aside and back (mount --move needs no fstab),
+# then reclaims the old payloads hidden under the new mounts from the root LV.
+config.vm.provision "shell", name: "disk-mounts", privileged: true, run: "always", inline: <<~'SHELL'
+  #!/bin/bash
+  set -eu
+
+  # The kernel refuses MS_MOVE when the moved mount's parent is shared, and systemd makes
+  # / rshared at boot, so the vboxsf mounts under /tmp/host-files can never be moved as is.
+  # Recursive: with /tmp on the box's tmpfs (Ubuntu >= 25.04 default), the shares' parent is
+  # that tmpfs mount, itself shared by inheritance from /. / stays private only for this
+  # provisioning run; the trap restores it on any exit.
+  mount --make-private /
+  trap 'mount --make-shared /' EXIT
+
+  # Recover from an interrupted previous run: put parked vboxsf shares back on /tmp,
+  # then drop the stale staging mounts so the mounts below don't fail with
+  # "already mounted".
+  if [ -d /mnt/share-hold ]; then
+    for m in /mnt/share-hold/*; do
+      [ -d "$m" ] || continue
+      name=$(basename "$m")
+      if mountpoint -q "$m"; then
+        mkdir -p "/tmp/host-files/$name"
+        mount --move "$m" "/tmp/host-files/$name"
+      fi
+      rmdir "$m" || true
+    done
+    rmdir /mnt/share-hold || true
+  fi
+  for s in /mnt/sandbox-tmp /mnt/sandbox-cache /mnt/sandbox-npm /mnt/sandbox-docker; do
+    if mountpoint -q "$s"; then umount "$s"; fi
+  done
+
+  # Find a data disk by filesystem label, else by exact size among raw disks.
+  locate() {
+    local label=$1 bytes=$2 d
+    for d in /dev/sd[b-z]; do
+      [ -b "$d" ] || continue
+      if [ "$(blkid -o value -s LABEL "$d" 2>/dev/null || true)" = "$label" ]; then
+        printf '%s\n' "$d"; return 0
+      fi
+    done
+    for d in /dev/sd[b-z]; do
+      [ -b "$d" ] || continue
+      [ -z "$(blkid -o value -s TYPE "$d" 2>/dev/null || true)" ] || continue
+      if [ "$(blockdev --getsize64 "$d")" = "$bytes" ]; then
+        printf '%s\n' "$d"; return 0
+      fi
+    done
+    return 1
+  }
+
+  add_fstab() {
+    local line=$1
+    grep -qF "$line" /etc/fstab && return 0
+    if grep -q '^#VAGRANT-BEGIN' /etc/fstab; then
+      sed -i "/^#VAGRANT-BEGIN/i $line" /etc/fstab
+    else
+      printf '%s\n' "$line" >>/etc/fstab
+    fi
+  }
+
+  # Locate and format one disk per call: locate()'s raw-size fallback would otherwise
+  # answer the same 5G disk twice for tmp and npm when both are still unformatted
+  # (fresh VM). Once formatted, a disk has a TYPE and the fallback skips it.
+  ensure_disk() {
+    local label=$1 bytes=$2 dev
+    dev=$(locate "$label" "$bytes") || { echo "disk-mounts: ${bytes} byte disk not found" >&2; exit 1; }
+    [ -n "$(blkid -o value -s TYPE "$dev" 2>/dev/null || true)" ] || mkfs.ext4 -q -m 0 -L "$label" "$dev"
+    printf '%s\n' "$dev"
+  }
+
+  tmp_dev=$(ensure_disk sandbox-tmp 5368709120)
+  cache_dev=$(ensure_disk sandbox-cache 21474836480)
+  npm_dev=$(ensure_disk sandbox-npm 5368709120)
+  docker_dev=$(ensure_disk sandbox-docker 10737418240)
+
+  add_fstab 'LABEL=sandbox-tmp /tmp ext4 defaults,nofail 0 2'
+  add_fstab 'LABEL=sandbox-cache /home/vagrant/.cache ext4 defaults,nofail 0 2'
+  add_fstab 'LABEL=sandbox-npm /home/vagrant/.npm ext4 defaults,nofail 0 2'
+  add_fstab 'LABEL=sandbox-docker /var/lib/docker-lv/containers ext4 defaults,nofail 0 2'
+
+  # ~/.cache: copy the existing cache onto the new disk, then mount over it.
+  if ! findmnt -rn /home/vagrant/.cache >/dev/null; then
+    mkdir -p /mnt/sandbox-cache /home/vagrant/.cache
+    mount "$cache_dev" /mnt/sandbox-cache
+    cp -a /home/vagrant/.cache/. /mnt/sandbox-cache/
+    umount /mnt/sandbox-cache
+    mount "$cache_dev" /home/vagrant/.cache
+    chown vagrant:vagrant /home/vagrant/.cache
+    chmod 700 /home/vagrant/.cache
+    rmdir /mnt/sandbox-cache
+    echo "disk-mounts: /home/vagrant/.cache mounted"
+  fi
+
+  # ~/.npm: pure npm cache (_cacache/_logs/_npx), fully regenerable: mount the fresh
+  # disk empty, no copy; the reclaim step below drops the old payload from the root LV.
+  if ! findmnt -rn /home/vagrant/.npm >/dev/null; then
+    mkdir -p /home/vagrant/.npm
+    mount "$npm_dev" /home/vagrant/.npm
+    chown vagrant:vagrant /home/vagrant/.npm
+    chmod 775 /home/vagrant/.npm
+    echo "disk-mounts: /home/vagrant/.npm mounted"
+  fi
+
+  # podman storage: real state (images, layers, volumes) -> copy it onto the disk before
+  # mounting. Quiet the store first: the user socket would immediately answer again under
+  # the lingering linger session, and conmon keeps writing while containers run. They
+  # stay stopped after the switch (the podman-user step re-enables the socket during the
+  # same up; containers come back with podman start / compose up).
+  if ! findmnt -rn /var/lib/docker-lv/containers >/dev/null; then
+    runuser -u vagrant -- env XDG_RUNTIME_DIR=/run/user/1000 systemctl --user stop podman.socket 2>/dev/null || true
+    if [ -n "$(runuser -u vagrant -- env XDG_RUNTIME_DIR=/run/user/1000 podman ps -q 2>/dev/null || true)" ]; then
+      echo "disk-mounts: stopping running containers for the storage migration"
+      runuser -u vagrant -- env XDG_RUNTIME_DIR=/run/user/1000 podman stop -a >/dev/null
+    fi
+    if findmnt -R -t overlay /var/lib/docker-lv >/dev/null 2>&1; then
+      echo "disk-mounts: overlay mounts still under /var/lib/docker-lv after stopping podman" >&2
+      exit 1
+    fi
+    mkdir -p /var/lib/docker-lv/containers /mnt/sandbox-docker
+    used_kib=$(du -sx /var/lib/docker-lv/containers | awk '{print $1}')
+    cap_kib=$(( $(blockdev --getsize64 "$docker_dev") / 1024 ))
+    if [ "$used_kib" -gt $(( cap_kib * 90 / 100 )) ]; then
+      echo "disk-mounts: containers payload (${used_kib} KiB) exceeds 90% of the data disk, clean podman storage first" >&2
+      exit 1
+    fi
+    mount "$docker_dev" /mnt/sandbox-docker
+    # cp -a = --preserve=all: the rootless subuid/subgid mappings are numeric ownership,
+    # and the overlay driver relies on the xattrs; only the full set survives the move.
+    cp -a /var/lib/docker-lv/containers/. /mnt/sandbox-docker/
+    umount /mnt/sandbox-docker
+    mount "$docker_dev" /var/lib/docker-lv/containers
+    chown vagrant:vagrant /var/lib/docker-lv/containers
+    chmod 755 /var/lib/docker-lv/containers
+    rmdir /mnt/sandbox-docker
+    echo "disk-mounts: /var/lib/docker-lv/containers mounted"
+  fi
+
+  # /tmp: drop stale task leftovers, copy the rest, switch the mount live. The guard
+  # checks that the data disk backs /tmp, not merely that something is mounted: Ubuntu
+  # >= 25.04 ships /tmp on tmpfs, and "already mounted" would skip the switch, leaving
+  # the next boot mount the fresh mkfs root (0755 root:root) from fstab over it. Stacking
+  # the ext4 over the tmpfs keeps running sessions' sockets alive until that reboot.
+  if ! findmnt -rno SOURCE /tmp | grep -qx "$tmp_dev"; then
+    find /tmp -maxdepth 1 -type f -mtime +1 -delete
+    rm -rf /tmp/pytest-of-vagrant
+    used_kib=$(du -sx /tmp | awk '{print $1}')
+    cap_kib=$(( $(blockdev --getsize64 "$tmp_dev") / 1024 ))
+    if [ "$used_kib" -gt $(( cap_kib * 90 / 100 )) ]; then
+      echo "disk-mounts: /tmp payload (${used_kib} KiB) exceeds 90% of the data disk, clean it first" >&2
+      exit 1
+    fi
+    mkdir -p /mnt/sandbox-tmp /mnt/share-hold
+    mount "$tmp_dev" /mnt/sandbox-tmp
+    # tar ignores sockets (X11, ssh-agent): running sessions lose them, new ones recreate them.
+    # No pipefail: the creating tar warns about sockets and live-changing files, the copy proceeds.
+    tar -C /tmp --exclude=./host-files -cf - . | tar -C /mnt/sandbox-tmp -xf -
+    for m in /tmp/host-files/*; do
+      [ -d "$m" ] || continue
+      name=$(basename "$m")
+      if mountpoint -q "$m"; then
+        mkdir -p "/mnt/share-hold/$name"
+        # Repeated mount -a runs stacked duplicate vboxsf mounts. MS_MOVE refuses to move
+        # a mount whose parent is shared, and for a stacked mount the parent is the
+        # duplicate below: peel all but the bottom one (lazy fallback for busy ones).
+        while [ "$(findmnt -rn "$m" | wc -l)" -gt 1 ]; do
+          umount "$m" || umount -l "$m" || break
+        done
+        mount --move "$m" "/mnt/share-hold/$name"
+      fi
+    done
+    umount /mnt/sandbox-tmp
+    mount "$tmp_dev" /tmp
+    chmod 1777 /tmp
+    mkdir -p /tmp/host-files
+    for m in /mnt/share-hold/*; do
+      [ -d "$m" ] || continue
+      name=$(basename "$m")
+      mkdir -p "/tmp/host-files/$name"
+      mount --move "$m" "/tmp/host-files/$name"
+      rmdir "/mnt/share-hold/$name"
+    done
+    rmdir /mnt/sandbox-tmp /mnt/share-hold
+    echo "disk-mounts: /tmp mounted"
+  fi
+
+  # Re-assert /tmp permissions on every up: a disk formatted by an earlier run and mounted
+  # from fstab at boot keeps the mkfs.ext4 root default (0755 root:root), which breaks every
+  # non-root /tmp write (hermes installer mktemp, task scratch dirs) before any later step
+  # could notice. No-op on the box tmpfs or an already correct disk; disk-mounts is the
+  # first provisioner, so all user steps that follow see a usable /tmp.
+  chmod 1777 /tmp
+
+  # Reclaim the old payloads now hidden under the new mounts on the root LV.
+  # A plain (non-recursive) bind of / exposes the underlying directories only;
+  # the device-number guard skips any path that is not (yet) a live separate
+  # mount, so this is safe to run unconditionally on every up.
+  mkdir -p /mnt/oldroot
+  mountpoint -q /mnt/oldroot || mount --bind / /mnt/oldroot
+  for p in tmp home/vagrant/.cache home/vagrant/.npm var/lib/docker-lv/containers; do
+    if [ -d "/mnt/oldroot/$p" ] && [ "$(stat -c %d "/mnt/oldroot/$p")" != "$(stat -c %d "/$p")" ]; then
+      find "/mnt/oldroot/$p" -mindepth 1 -delete
+    fi
+  done
+  umount /mnt/oldroot
+  rmdir /mnt/oldroot
+SHELL
+
+# The "chown, install" step runs once, before the "Mount host files" provisioner of the
+# main Vagrantfile ever created /home/vagrant/.local{,/bin,/share,/state} and .config as
+# root; user steps (hermes installer, pip --user, uv) then fail with "mkdir: Permission
+# denied". Re-assert ownership of the XDG roots on every up, before any user provisioner
+# runs; non-recursive, the mounted trees below carry their own (host-mapped) ownership.
+config.vm.provision "shell", name: "home-ownership", privileged: true, run: "always", inline: <<~SHELL
+  set -eu
+  for d in /home/vagrant/.local /home/vagrant/.local/bin /home/vagrant/.local/share \
+           /home/vagrant/.local/state /home/vagrant/.config; do
+    # A dangling symlink (leftover of an interrupted run) would make chown fail on
+    # dereference: replace it by a real directory.
+    if [ -L "$d" ] && [ ! -e "$d" ]; then rm -f "$d"; fi
+    install -d -o vagrant -g vagrant -m 755 "$d"
+  done
+  # /home/vagrant/.cache is chowned by disk-mounts once mounted; || true for the
+  # pre-mount window, /home/vagrant always exists.
+  chown vagrant:vagrant /home/vagrant
+  chown vagrant:vagrant /home/vagrant/.cache 2>/dev/null || true
+SHELL
+
+# Containers: podman, provisioned below (the docker template section is intentionally unused).
+provision_sections = ["base", "python", "node", "k8s", "gh", "opencode"]
+
+# Vagrant commutes as root: provisioning and vboxsf mounts no longer need an unrestricted
+# sudo for the vagrant user, which lets its sudo be locked down without breaking
+# vagrant up/reload. Root SSH authenticates by key (box public key copied to
+# /root/.ssh/authorized_keys; the root password is locked, sshd allows key-only).
+# `vagrant ssh` still lands on vagrant: /root/.bashrc drops interactive shells via su.
+#config.ssh.username = "root"
+
+# Note : le partage VirtualBox Documents Stéphane était monté en lecture seule, je l'ai remonté en rw (sudo mount -o remount,rw).
+
+# Documents (don't share ~/.config it contains credentials, be careful to don't share secrets in .bin)
+# project_mount.call("~/bin", "/home/sbrunner/bin", writable: false, fmask: "033")
+project_mount.call("~/.mozilla", "/home/sbrunner/.mozilla", writable: false, fmask: "033")
+project_mount.call("~/Documents", "/home/sbrunner/Documents", writable: false, fmask: "033")
+project_mount.call("~/Documents Stéphane/AI", "/home/sbrunner/Documents Stéphane/AI", writable: true, fmask: "033")
+project_mount.call("~/Documents Stéphane Laetitia", "/home/sbrunner/Documents Stéphane Laetitia", writable: false, fmask: "033")
+project_mount.call("~/Cron", "/home/sbrunner/Cron", writable: false, fmask: "033")
+project_mount.call("~/Paperless", "/home/sbrunner/Paperless", writable: false, fmask: "033")
+project_mount.call("~/Paperless/scan", "/home/sbrunner/Paperless/scan", writable: true, fmask: "033")
+project_mount.call("~/Paperless/consume", "/home/sbrunner/Paperless/consume", writable: true, fmask: "033")
+
+
+project_mount.call("~/workspace-ai", "/home/sbrunner/workspace-ai", writable: true, fmask: "033")
+project_mount.call("~/bin/ai/Vagrantfile.local", "/home/sbrunner/bin/ai/Vagrantfile.local", writable: true)
+# TODO: comment why
+project_mount.call("~/bin/ai/opencode/agents/", "/home/vagrant/.agents/", writable: true, fmask: "133")
+# new agents, permissions
+project_mount.call("~/bin/ai/opencode/", "/home/vagrant/.config/opencode/", writable: true, fmask: "033")
+# selected model and prompt history
+project_mount.call("~/bin/ai/opencode/state/", "/home/vagrant/.local/state/opencode", writable: true, fmask: "133")
+project_mount.call("~/bin/ai/gitconfig", "/home/vagrant/.gitconfig", writable: false)
+project_mount.call("~/Documents Stéphane/ai/opencode/mem/", "/home/vagrant/.opencode-mem", writable: true, fmask: "133")
+
+# Hermes
+# The host dir only stores versioned backup archives (hermes backup zips); ~/.hermes itself
+# stays on the native filesystem. Archives contain .env/auth material: keep 700/600.
+# The host dir must exist before the next up/reload: mkdir -p ~/Documents\ Stéphane/ai/hermes
+project_mount.call("~/Documents Stéphane/ai/hermes/", "/home/vagrant/hermes-backup", writable: true, dmode: "700", fmode: "600")
+
+project_mount.call("~/bin/home/.gitignore", "/home/vagrant/.gitignore", writable: true)
+
+project_mount.call("~/bin/ai/gnupg", "/home/vagrant/.gnupg", writable: true, fmode: "600", dmode: "700")
+project_mount.call("~/bin/ai/bashrc", "/home/vagrant/.bashrc-add", writable: true)
+project_mount.call("~/Documents Stéphane/ai/cq", "/home/vagrant/.local/share/cq", writable: true, fmask: "033")
+# Signal (signal-cli): identity keys + linked-account data on the host, survive box recreation
+project_mount.call("~/Documents Stéphane/ai/signal-cli/", "/home/vagrant/.local/share/signal-cli", writable: true, dmode: "700", fmode: "600")
+# sessions
+project_mount.call("~/Documents Stéphane/ai/opencode", "/home/vagrant/.local/share/opencode", writable: true, fmask: "133")
+project_mount.call("~/bin/repo.yaml", "/home/vagrant/bin/repo.yaml", writable: true)
+project_mount.call("/home/linuxbrew/.linuxbrew/", "/home/linuxbrew/.linuxbrew/", writable: false, fmask: "133")
+project_mount.call("~/bin/bashrc_ps1", "/home/vagrant/.bashrc_ps1", writable: false)
+project_mount.call("/home/share", "/home/share", writable: true, fmask: "133")
+
+# Ports forwarded to the host (localhost on the host machine). VBox NAT sends them to the
+# guest NAT IP (10.0.2.15), never to the guest's 127.0.0.1: a service behind a forward must
+# listen on a non-loopback address (Vite dev servers: start with --host).
+# Single source of truth: the same list feeds the inbound allow rule of the
+# sandbox-firewall provisioner below; adding a port here opens the firewall too.
+# 8009 = the maison-3d viewer (`.venv/bin/python3 -m http.server 8009` in the VM)
+# 5177, 5178 = Fred house (Vite dev servers)
+forwarded_ports = [5177, 5178, 8009]
+forwarded_ports.each do |port|
+  config.vm.network "forwarded_port", guest: port, host: port, host_ip: "127.0.0.1", auto_correct: true
+end
+
+
+
+
+config.vm.provision "shell", name: "install applications", privileged: false, inline: <<~SHELL
+  set -eu
+
+  su - vagrant -c 'python3 -m venv "/home/vagrant/.venv"'
+  su - vagrant -c '/home/vagrant/.venv/bin/pip install uv prek pyyaml ruff mypy pyrefly poetry applications-download githubkit'
+
+  # su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=rclone/rclone'
+  # su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=aquasecurity/trivy'
+  # su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=koalaman/shellcheck'
+  # su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=cli/cli'
+  # su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=docker/compose'
+  # su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=iffse/pay-respects'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=kubernetes/kubernetes'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=helm/helm'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=snyk/cli'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=helm/chart-releaser'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=hadolint/hadolint'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=transifex/cli'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=google/google-java-format'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=nvm-sh/nvm'
+  su - vagrant -c '/home/vagrant/.venv/bin/applications-download install --name=rtk-ai/rtk'
+
+  # Security considerations
+  su - vagrant -c 'pip config set global.only-binary :all:'
+  su - vagrant -c 'pip config set install.uploaded-prior-to P7D'
+  su - vagrant -c 'npm config set ignore-scripts true'
+SHELL
+
+# Runs as root (SSH user is root); the user-owned parts drop privileges explicitly.
+config.vm.provision "shell", name: "chown, install, venv, language-server, bashrc", privileged: false, inline: <<~SHELL
+  set -eu
+  chown -h vagrant:vagrant /home/vagrant/.config /home/vagrant/.local /home/vagrant/.local/share || true
+
+  sudo apt-get update
+  # apt-get upgrade --yes
+  sudo apt-get install --yes git openjdk-17-jdk-headless python3-pip python3-venv clangd libpq-dev ripgrep nodejs rustup
+  # NodeSource's nodejs bundles npm and declares Conflicts: npm (the Ubuntu package): install
+  # that one only on a box still on Ubuntu nodejs, where npm is a separate package.
+  if ! command -v npm >/dev/null 2>&1; then
+    sudo apt-get install --yes npm
+  fi
+  # The rustup apt package installs only the proxies; a real toolchain is required
+  # to compile the Rust pre-commit hooks (e.g. ripsecrets needs a recent rustc).
+  su - vagrant -c 'rustup default stable'
+
+  su - vagrant -c 'python3 -m venv "/home/vagrant/.venv"'
+  su - vagrant -c 'PATH="/home/vagrant/.venv/bin:$PATH" pip install applications-download'
+  chown -R vagrant:vagrant /home/vagrant/.venv
+
+  # The deb-based applications install system-wide through sudo apt-get in their finish-commands,
+  # so they must run as root (vagrant's sudo is restricted); the venv is not in root's PATH.
+  PATH="/home/vagrant/.venv/bin:$PATH" applications-download install --name=rclone/rclone
+  PATH="/home/vagrant/.venv/bin:$PATH" applications-download install --name=aquasecurity/trivy
+  PATH="/home/vagrant/.venv/bin:$PATH" applications-download install --name=cli/cli
+  PATH="/home/vagrant/.venv/bin:$PATH" applications-download install --name=iffse/pay-respects
+  # Shellcheck is a plain binary dropped in ~/.local/bin: install it as vagrant to keep it usable.
+  su - vagrant -c 'PATH="/home/vagrant/.venv/bin:$PATH" applications-download install --name=koalaman/shellcheck'
+
+  # rtk init --global --opencode
+
+  # ln -s /home/vagrant/.local/share/cq/backup/local.db /home/vagrant/.local/share/cq/
+  npm install -g --ignore-scripts typescript typescript-language-server oxlint
+
+  grep -q '.bashrc-add' /home/vagrant/.bashrc || echo '. /home/vagrant/.bashrc-add' >> /home/vagrant/.bashrc
+SHELL
+
+# Google Chrome: required by the chrome-devtools MCP server (opencode.json points its
+# --executablePath at /opt/google/chrome/chrome, the deb's install path). Idempotent and
+# run on every `vagrant up`/`provision` so a rebuilt box gets it back; dl.google.com is
+# public internet, allowed by the sandbox-firewall egress policy.
+config.vm.provision "shell", name: "chrome", privileged: true, run: "always", inline: <<~SHELL
+  set -eu
+  if [ ! -x /opt/google/chrome/chrome ]; then
+    wget -q -O /tmp/google-chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+    sudo apt-get update
+    sudo apt-get install -y /tmp/google-chrome.deb
+    rm -f /tmp/google-chrome.deb
+  fi
+SHELL
+
+# Signal CLI D-Bus policy: allow signal-cli daemon to own org.asamk.Signal on the system bus.
+# Without this, the daemon exits with: "Connection ':PID' is not allowed to own the service..."
+config.vm.provision "shell", name: "signal-cli-dbus", privileged: false, run: "always", inline: <<~'SHELL'
+  set -eu
+  if [ ! -f /etc/dbus-1/system.d/org.asamk.Signal.conf ]; then
+    cat >/etc/dbus-1/system.d/org.asamk.Signal.conf <<'DBUSPOLICY'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-BUS Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <policy context="system">
+    <allow own="org.asamk.Signal"/>
+    <allow send_destination="org.asamk.Signal"/>
+    <allow send_interface="org.asamk.Signal"/>
+    <allow send_interface="org.asamk.Signal.Receiver"/>
+    <allow send_interface="org.asamk.Signal.Sender"/>
+    <allow send_interface="org.asamk.Signal.Configuration"/>
+    <allow send_interface="org.asamk.Signal.Identity"/>
+    <allow send_interface="org.asamk.Signal.Contact"/>
+    <allow send_interface="org.asamk.Signal.Device"/>
+    <allow send_interface="org.asamk.Signal.Group"/>
+    <allow send_interface="org.asamk.Signal.Sticker"/>
+    <allow send_interface="org.asamk.Signal.Avatar"/>
+    <allow send_interface="org.asamk.Signal.UserStatus"/>
+    <allow send_interface="org.asamk.Signal.Call"/>
+    <allow send_interface="org.asamk.Signal.MessageRequest"/>
+  </policy>
+  <policy user="vagrant">
+    <allow own="org.asamk.Signal"/>
+    <allow send_destination="org.asamk.Signal"/>
+  </policy>
+</busconfig>
+DBUSPOLICY
+    systemctl restart dbus.service
+  fi
+SHELL
+
+# signal-cli: CLI for the Signal messenger, JVM build + openjdk-25 (signal-cli requires JRE >= 25).
+# The GraalVM native build is unusable here: it targets x86-64-v3 and VirtualBox does not expose
+# FMA to the guest ("CPU ISA level is lower than required"). The default `java` alternative is
+# pinned back to 17 after installing the 25 JRE; the /usr/local/bin/signal-cli wrapper sets
+# JAVA_HOME explicitly. The account data dir lives on the host share (project_mount above), so a
+# linked account survives box recreation. signal-cli must track Signal server changes (releases
+# older than ~3 months may stop working), so every up resolves the latest GitHub release and
+# re-downloads only when the installed version differs.
+config.vm.provision "shell", name: "signal-cli", privileged: false, run: "always", inline: <<~'SHELL'
+  set -eu
+  sudo apt-get update
+  sudo apt-get install -y --no-install-recommends openjdk-25-jre-headless
+  # The 25 JRE outranks 17 in the java alternative (priority 2511 > 1711); keep 17 as system
+  # default for the tooling provisioned against it.
+  if [ -x /usr/lib/jvm/java-17-openjdk-amd64/bin/java ]; then
+    update-alternatives --set java /usr/lib/jvm/java-17-openjdk-amd64/bin/java
+  fi
+  version=$(curl -Ls -o /dev/null -w %{url_effective} https://github.com/AsamK/signal-cli/releases/latest | sed -e 's/^.*\/v//')
+  installed=$(/usr/local/bin/signal-cli --version 2>/dev/null | awk '{print $2}' || true)
+  if [ "$installed" = "$version" ]; then
+    echo "signal-cli $version already installed"
+    exit 0
+  fi
+  echo "Installing signal-cli $version (installed: ${installed:-none})"
+  tmp=$(mktemp -d /tmp/signal-cli.XXXXXX)
+  curl -fL --retry 3 -o "$tmp/signal-cli.tar.gz" \
+    "https://github.com/AsamK/signal-cli/releases/download/v${version}/signal-cli-${version}.tar.gz"
+  tar xf "$tmp/signal-cli.tar.gz" -C /opt
+  rm -rf "$tmp"
+  ln -sfn "/opt/signal-cli-${version}" /opt/signal-cli-current
+  printf '%s\n' \
+    '#!/bin/sh' \
+    '# Written by Vagrantfile.local (signal-cli).' \
+    '# signal-cli needs JRE >= 25 while the system default java stays 17.' \
+    'export JAVA_HOME=/usr/lib/jvm/java-25-openjdk-amd64' \
+    'exec /opt/signal-cli-current/bin/signal-cli "$@"' \
+    >/usr/local/bin/signal-cli
+  chmod 0755 /usr/local/bin/signal-cli
+  /usr/local/bin/signal-cli --version
+  # Retire old versions, keep the current one.
+  find /opt -maxdepth 1 -name 'signal-cli-*' ! -name signal-cli-current ! -name "signal-cli-${version}" -exec rm -rf {} +
+SHELL
+
+# Containers: podman rootless instead of docker. The shared template section 30_docker.sh
+# is kept untouched in the repo for other projects but is not in provision_sections anymore;
+# a previously provisioned docker install is purged here.
+# TODO: remove the ~11G of stale old docker/containerd leftovers at the root of
+# /var/lib/docker-lv, keeping only the containers/ directory (owned by vagrant).
+config.vm.provision "shell", name: "podman", privileged: false, run: "always", inline: <<~SHELL
+  set -eu
+  sudo apt-get update
+  if dpkg -s docker-ce >/dev/null 2>&1 || dpkg -s docker-ce-cli >/dev/null 2>&1 || dpkg -s containerd.io >/dev/null 2>&1; then
+    sudo systemctl stop docker.service docker.socket containerd.service || true
+    sudo systemctl disable docker.service docker.socket containerd.service || true
+    sudo apt-get purge -y docker-ce docker-ce-cli docker-buildx-plugin docker-compose-plugin containerd.io
+    sudo apt-get autoremove --purge -y
+    sudo rm -f /etc/apt/sources.list.d/docker.list /etc/apt/keyrings/docker.gpg
+    sudo apt-get update
+  fi
+  sudo apt-get install -y --no-install-recommends podman uidmap fuse-overlayfs slirp4netns podman-compose podman-docker
+  if getent group docker >/dev/null 2>&1; then
+    sudo gpasswd -d vagrant docker >/dev/null 2>&1 || true
+    sudo groupdel docker >/dev/null 2>&1 || true
+  fi
+  if id -nG vagrant | tr ' ' '\n' | grep -qx lxd; then
+    sudo passwd -d vagrant lxd >/dev/null 2>&1 || true
+  fi
+  # linger for user systemd units (loginctl enable-linger fails: logind ProtectSystem=strict)
+  sudo mkdir -p /var/lib/systemd/linger
+  sudo touch /var/lib/systemd/linger/vagrant
+  # A stale-but-deferred systemd-logind restart (needrestart) after a systemd or
+  # libpam-systemd upgrade makes the PAM session of user@UID fail ("control process
+  # exited with error code") against the old logind. Do not abort the remaining
+  # provisioners over it: the linger file starts the manager at the next boot, and
+  # vagrant reload clears the condition.
+  sudo systemctl start user@1000.service \
+    || echo "podman: user@1000.service did not start (stale logind after a package upgrade?); it will start at the next boot, or run: vagrant reload" >&2
+  sudo install -d -o vagrant -g vagrant -m 755 /var/lib/docker-lv/containers
+SHELL
+
+# Containment (anti-accident): vagrant sudo is reduced to safe-apt/safe-dpkg/safe-rm/ls/cat
+# and the user is removed from the sudo group. Escalation via docker/lxd is closed by the
+# podman block above. apt -o hooks, dpkg -i and /tmp/../ traversal are refused by the
+# wrappers themselves; vboxsf chmod semantics make a sudoers-only allowlist unsafe for rm.
+config.vm.provision "shell", name: "lockdown", privileged: false, run: "always", inline: <<~'SHELL'
+  set -eu
+  sudo mkdir -p /root/lockdown-backup
+  for f in /etc/sudoers.d/vagrant /etc/sudoers.d/99_vagrant; do
+    [ -f "$f" ] && sudo cp -a "$f" /root/lockdown-backup/ || true
+  done
+  # only for non sudo
+#  cat >/usr/local/bin/safe-apt <<'WRAP'
+##!/bin/bash
+## Exposed through sudo for the sandbox user: only benign apt-get operations.
+## Every option that could load alternative configuration or run helper code
+## (-o, -c, --option, target releases, allow-*) and every path (.deb, URLs) is
+## rejected, so apt hooks and maintainer scripts cannot be smuggled in.
+#set -eu
+#case "${1:-}" in
+#  update|install|remove|purge|autoremove|full-upgrade|upgrade|list|show|search) cmd="$1"; shift ;;
+#  *) echo "safe-apt: subcommand not allowed: ${1:-<none>}" >&2; exit 1 ;;
+#esac
+#args=()
+#for a in "$@"; do
+#  case "$a" in
+#    -y|--yes|-q|-qq|--quiet|-s|--simulate|--no-install-recommends|--no-upgrade|--reinstall|-f|--fix-broken|--installed)
+#      args+=("$a") ;;
+#    -*) echo "safe-apt: option not allowed: $a" >&2; exit 1 ;;
+#    *)
+#      [[ "$a" =~ ^[a-z0-9][a-z0-9+.-]*([=:][a-zA-Z0-9.+~-]+)?$ ]] \
+#        || { echo "safe-apt: not a plain package name: $a" >&2; exit 1; }
+#      args+=("$a") ;;
+#  esac
+#done
+#export DEBIAN_FRONTEND=noninteractive
+#exec /usr/bin/apt-get "$cmd" ${args[@]+"${args[@]}"}
+#WRAP
+#  cat >/usr/local/bin/safe-dpkg <<'WRAP'
+##!/bin/bash
+## Read-only dpkg queries only; installation/removal is never allowed.
+#set -eu
+#pkg_re='^[a-z0-9][a-z0-9+.-]*$'
+#case "${1:-}" in
+#  -l)
+#    shift
+#    while [ $# -gt 0 ]; do
+#      [[ "$1" =~ $pkg_re ]] || { echo "safe-dpkg: bad argument: $1" >&2; exit 1; }
+#      shift
+#    done
+#    exec /usr/bin/dpkg -l ;;
+#  -L|-s|--status)
+#    mode="$1"; shift
+#    [ $# -eq 1 ] || { echo "usage: safe-dpkg -l [pattern] | -L pkg | -s pkg" >&2; exit 1; }
+#    [[ "$1" =~ $pkg_re ]] || { echo "safe-dpkg: bad package: $1" >&2; exit 1; }
+#    exec /usr/bin/dpkg "$mode" "$1" ;;
+#  *) echo "safe-dpkg: only -l, -L, -s allowed" >&2; exit 1 ;;
+#esac
+#WRAP
+#  cat >/usr/local/bin/safe-rm <<'WRAP'
+##!/bin/bash
+## Remove only paths that stay under /tmp after resolution (-r/-f flags only).
+## A sudoers wildcard like rm /tmp/* would be escapable via /tmp/../etc/x or
+## symlinks; realpath() closes both holes. /tmp itself is refused.
+#set -eu
+#flags=()
+#paths=()
+#seen_dashdash=false
+#while [ $# -gt 0 ]; do
+#  a="$1"; shift
+#  case "$a" in
+#    --) seen_dashdash=true ;;
+#    -[rf]|-fr|-rf)
+#      [[ "$seen_dashdash" == true ]] && { echo "safe-rm: flags after -- not allowed" >&2; exit 1; }
+#      flags+=("$a") ;;
+#    -*) echo "safe-rm: option not allowed: $a" >&2; exit 1 ;;
+#    *)
+#      [[ "$a" == /tmp/* ]] || { echo "safe-rm: only paths under /tmp/: $a" >&2; exit 1; }
+#      real=$(/usr/bin/realpath -m -- "$a")
+#      [[ "$real" == /tmp/* ]] || { echo "safe-rm: resolves outside /tmp: $a -> $real" >&2; exit 1; }
+#      paths+=("$a") ;;
+#  esac
+#done
+#[ ${#paths[@]} -gt 0 ] || { echo "usage: safe-rm [-r|-f|-rf|-fr] /tmp/PATH..." >&2; exit 1; }
+#exec /usr/bin/rm ${flags[@]+"${flags[@]}"} -- "${paths[@]}"
+#WRAP
+#  chmod 0755 /usr/local/bin/safe-apt /usr/local/bin/safe-dpkg /usr/local/bin/safe-rm
+#  printf 'vagrant ALL=(ALL) NOPASSWD: /usr/local/bin/safe-apt, /usr/local/bin/safe-dpkg, /usr/local/bin/safe-rm, /usr/bin/ls, /usr/bin/cat\n' >/etc/sudoers.d/90-agent
+#  chmod 440 /etc/sudoers.d/90-agent
+#  visudo -cf /etc/sudoers.d/90-agent >/dev/null
+#  rm -f /etc/sudoers.d/vagrant /etc/sudoers.d/99_vagrant
+#  if id -nG vagrant | tr ' ' '\n' | grep -qx sudo; then
+#    gpasswd -d vagrant sudo >/dev/null 2>&1 || true
+#  fi
+SHELL
+
+# Egress firewall: the VM cannot reach private networks (LAN/NAS/router/CGNAT);
+# public Internet and the VBox NAT infrastructure stay allowed. Inbound is limited
+# to the ports Vagrant forwards. Add legitimate LAN exceptions to lan-allow below
+# (the provisioner rewrites /etc/nftables.conf on every up, so the set must be
+# maintained here). Rollback: systemctl disable --now nftables and restore
+# /root/lockdown-backup/nftables.conf.orig.
+# only for non sudo
+#config.vm.provision "shell", name: "sandbox-firewall", privileged: false, run: "always", inline: <<~SHELL
+#  set -eu
+#  mkdir -p /root/lockdown-backup
+#  [ -f /root/lockdown-backup/nftables.conf.orig ] || cp /etc/nftables.conf /root/lockdown-backup/nftables.conf.orig
+#  cat >/etc/nftables.conf <<'NFT'
+##!/usr/sbin/nft -f
+#
+#flush ruleset
+#
+## Sandbox VM egress policy: private networks (LAN/NAS/router/CGNAT) are blocked,
+## public Internet stays allowed for apt/npm/pip/git/HF. Inbound is only what
+## Vagrant forwards from the host (22, #{forwarded_ports.sort.join(", ")}) plus DHCP replies.
+## Exceptions: add entries to lan-allow here AND in the sandbox-firewall block of
+## Vagrantfile.local (the provisioner rewrites this file on every up).
+#table inet filter {
+#  set lan-allow {
+#    type ipv4_addr
+#    flags interval
+#    # Paperless (Tailscale CGNAT address of the NAS)
+#    elements = { 100.88.77.85 }
+#  }
+#
+#  set private-nets {
+#    type ipv4_addr
+#    flags interval
+#    elements = { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+#                 169.254.0.0/16, 100.64.0.0/10, 198.18.0.0/15 }
+#  }
+#
+#  chain egress-block {
+#    meta l4proto tcp reject with tcp reset
+#    drop
+#  }
+#
+#  chain output {
+#    type filter hook output priority filter; policy accept;
+#    oifname "lo" accept
+#    ct state established,related accept
+#    # VBox NAT infrastructure (gateway 10.0.2.2, DNS/DHCP 10.0.2.3)
+#    ip daddr 10.0.2.0/24 accept
+#    ip daddr @lan-allow accept
+#    # IPv6 has no connectivity here; only keep DAD, link-local and multicast
+#    ip6 daddr != { ::/128, ::1/128, fe80::/10, ff00::/8 } counter limit rate 10/minute log prefix "sandbox-egress6: " jump egress-block
+#    ip daddr @private-nets counter limit rate 10/minute log prefix "sandbox-egress: " jump egress-block
+#  }
+#
+#  chain input {
+#    type filter hook input priority filter; policy drop;
+#    iifname "lo" accept
+#    ct state established,related accept
+#    # DHCP lease renewals on the NAT interface
+#    iifname "eth0" udp sport 67 udp dport 68 accept
+#    # IPv6 neighbor discovery, needed for link-local addressing
+#    iifname "eth0" ip6 nexthdr icmpv6 icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert } accept
+#    # Vagrant forwarded ports from the host (forwarded_ports): ssh, maison-3d, Fred house
+#    tcp dport { 22, #{forwarded_ports.sort.join(", ")} } ct state new accept
+#  }
+#
+#  chain forward {
+#    type filter hook forward priority filter; policy accept;
+#  }
+#}
+#NFT
+#  nft -c -f /etc/nftables.conf
+#  systemctl enable nftables >/dev/null 2>&1
+#  systemctl restart nftables
+#SHELL
+
+# Two known Vagrant/Ubuntu pitfalls on this box, repaired on every up:
+#  - the initrd does not always remount / rw early (the bento image ships no persistent
+#    enablement for systemd-remount-fs), and everything then fails with EROFS, including
+#    Vagrant's own fstab sed: install a persistent early rw-remount unit;
+#  - Vagrant escapes non-ASCII guest paths as invalid sequences (\é) in /etc/fstab and
+#    mount ignores those lines (shares missing at boot): repair the block after Vagrant
+#    rewrote it, then mount the shares it skipped.
+config.vm.provision "shell", name: "fstab-boot-fixes", privileged: true, run: "always", inline: <<~'SHELL'
+  set -eu
+  mount -o remount,rw / || true
+  if [ ! -e /etc/systemd/system/root-rw-remount.service ]; then
+    cat >/etc/systemd/system/root-rw-remount.service <<'UNIT'
+[Unit]
+Description=Guarantee rw root early (initrd sometimes skips the remount)
+DefaultDependencies=no
+Before=sysinit.target
+After=systemd-remount-fs.service
+Wants=systemd-remount-fs.service
+Conflicts=shutdown.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/mount -o remount,rw /
+
+[Install]
+WantedBy=sysinit.target
+UNIT
+    systemctl daemon-reload
+    systemctl enable root-rw-remount.service
+  fi
+  if grep -q '\\[^0-7\\]' /etc/fstab; then
+    sudo sed -i 's/\\é/\\303\\251/g; s/\\ /\\040/g' /etc/fstab
+    sudo systemctl daemon-reload
+  fi
+  # Stale shares left mounted on directories whose name contains the literal \303 escape text
+  # (Vagrant mounted them while the fstab lines were still broken). mount -a skips those devices
+  # as already mounted, so unmount them and remove the parasite dirs; the correct paths are
+  # mounted by the mount -a below. Children first, and never rm -rf: a dir is only removed when
+  # it is not (or no longer) a mountpoint, so live share content can never be deleted.
+  for d in '/home/sbrunner/Documents St\303\251phane/AI' \
+           '/home/sbrunner/Documents St\303\251phane' \
+           '/home/sbrunner/Documents St\303\251phane Laetitia'; do
+    [ -e "$d" ] || continue
+    mountpoint -q -- "$d" && umount -- "$d" || true
+    if [ -d "$d" ] && ! mountpoint -q -- "$d"; then
+      rmdir -- "$d" || true
+    fi
+  done
+  mount -a || true
+SHELL
+
+# Interactive root logins (vagrant ssh) drop to the vagrant user. With X11 forwarding
+# (config.ssh.forward_x11) the xauth cookie is re-owned for vagrant first, so xclip-based
+# clipboard keeps working. Non-interactive SSH runs (provisioning) are unaffected.
+# The cookie file is named by display number and pruned only when its X11 TCP listener is
+# gone (i.e. the SSH tunnel is dead): an age-based cleanup used to delete the cookie of
+# sessions older than a day and silently broke the clipboard in long-lived terminals.
+# Escape hatch for a real root shell: vagrant ssh -- -t 'KEEP_ROOT_SHELL=1 bash -l'
+# only for nonsudo
+#config.vm.provision "shell", name: "root-vagrant-drop", privileged: false, run: "always", inline: <<~'SHELL'
+#  set -eu
+#  sed -i '/# BEGIN sandbox vagrant-drop/,/# END sandbox vagrant-drop/d' /root/.bashrc
+#  cat >>/root/.bashrc <<'DROP'
+## BEGIN sandbox vagrant-drop
+#case $- in
+#  *i*)
+#    if [ "$(id -u)" = 0 ] && [ -z "${KEEP_ROOT_SHELL:-}" ]; then
+#      xsrc="${XAUTHORITY:-$HOME/.Xauthority}"
+#      _dropdir=/home/sbrunner/workspace-ai
+#      if [ -n "${DISPLAY:-}" ] && [ -r "$xsrc" ]; then
+#        dnum=${DISPLAY#*:}; dnum=${dnum%%.*}
+#        case "$dnum" in ''|*[!0-9]*) dnum= ;; esac
+#        # Prune cookie files whose X11 listener is gone (dead SSH tunnel). Never touch a
+#        # file while its :60NN port still listens: the owning session may be any age.
+#        if [ -n "$dnum" ]; then
+#          for xold in /tmp/vagrant-xauth.[0-9]*; do
+#            [ -e "$xold" ] || continue
+#            dold=${xold##*.}
+#            case "$dold" in ''|*[!0-9]*) continue ;; esac
+#            [ -n "$(ss -ltnH "( sport = :$((6000 + dold)) )" 2>/dev/null)" ] || rm -f "$xold"
+#          done
+#        fi
+#        if [ -n "$dnum" ]; then
+#          xfile=/tmp/vagrant-xauth.$dnum
+#        else
+#          xfile=$(mktemp /tmp/vagrant-xauth.XXXXXX)
+#        fi
+#        xauth -f "$xsrc" nlist 2>/dev/null | xauth -f "$xfile" merge 2>/dev/null \
+#          || { xauth -f "$xsrc" extract - "$DISPLAY" >"$xfile" 2>/dev/null \
+#               || cp "$xsrc" "$xfile"; }
+#        chown vagrant:vagrant "$xfile" 2>/dev/null || true
+#        chmod 600 "$xfile" 2>/dev/null || true
+#        echo "$(date -Is) drop-x DISPLAY=$DISPLAY SRC=$xsrc FILE=$xfile" >>/tmp/vagrant-drop.log 2>/dev/null || true
+#        exec sudo -u vagrant env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus DISPLAY="$DISPLAY" XAUTHORITY="$xfile" sh -c "cd '$_dropdir' 2>/dev/null || cd ~; exec bash -l"
+#      fi
+#      echo "$(date -Is) drop-plain DISPLAY=${DISPLAY:-none} xsrc=$xsrc readable=$([ -r "$xsrc" ] && echo yes || echo no)" >>/tmp/vagrant-drop.log 2>/dev/null || true
+#      exec sudo -u vagrant env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus sh -c "cd '$_dropdir' 2>/dev/null || cd ~; exec bash -l"
+#    fi ;;
+#esac
+## END sandbox vagrant-drop
+#DROP
+#SHELL
+
+
+# Control UI: the gateway binds to loopback inside the VM (127.0.0.1 only) and VBox
+# forwarded_port targets the guest NAT IP (10.0.2.15), so a forward can never reach a
+# loopback-only service: the browser just gets "connection was reset". Use an SSH tunnel
+# from the host instead: vagrant ssh -- -L 18789:127.0.0.1:18789  ->  http://127.0.0.1:18789/
+# (do not re-add a forwarded_port on 18789: it squats the host port only to reset it).
+
+# Hermes Agent (Nous Research): CLI-only install for the vagrant user. Code lands in
+# ~/.hermes/hermes-agent, launcher in ~/.local/bin/hermes; PM brings its own pinned
+# Python/Node. Browser (Chromium) and computer-use driver are skipped; add them later
+# with `hermes pm install chromium` / `hermes pm install cua-driver` if needed.
+# Provider and API keys are deliberately NOT provisioned: configure them interactively
+# after boot with `hermes setup` (or `hermes setup --portal`, or `hermes model`).
+# Updates are manual too (`hermes update`); this block only installs once.
+config.vm.provision "shell", name: "hermes-root", privileged: true, run: "always", inline: <<~SHELL
+  set -eu
+  # Installer prerequisites (git/curl/tar/sha256sum) plus libatomic1, which the Node.js
+  # managed by Hermes PM links against; minimal Ubuntu does not ship it and the locked-down
+  # vagrant sudo cannot install it afterwards.
+  sudo apt-get update
+  sudo apt-get install -y --no-install-recommends git curl tar ca-certificates coreutils libatomic1
+SHELL
+
+# Second step for the vagrant user: same re-execution (with
+# config.ssh.username = root, privileged: false does NOT drop to vagrant), so the script
+# copies itself to a temp file owned by vagrant and re-runs via su when started as root.
+config.vm.provision "shell", name: "hermes-user", privileged: false, run: "always", inline: <<~SHELL
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [ "$(id -un)" != "vagrant" ]; then
+    if [ "$(id -u)" = 0 ]; then
+      script=$(mktemp /tmp/hermes-user.XXXXXX)
+      cp "$0" "$script"
+      chown vagrant:vagrant "$script"
+      chmod 0700 "$script"
+      if su - vagrant -c "bash '$script'"; then
+        rc=0
+      else
+        rc=$?
+      fi
+      rm -f "$script"
+      exit "$rc"
+    fi
+    echo "hermes-user: must run as the vagrant user, got $(id -un)" >&2
+    exit 1
+  fi
+  export HOME=/home/vagrant
+  export USER=vagrant
+  export LOGNAME=vagrant
+  export PATH=/home/vagrant/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/bin
+  # Idempotent: only install when the launcher is missing; never auto-update here.
+  if [ ! -x /home/vagrant/.local/bin/hermes ]; then
+    curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- \
+      --non-interactive --skip-browser --skip-computer-use
+  fi
+  hermes --version
+SHELL
+
+# Hermes backup: ~/.hermes lives on the native filesystem; the host share
+# /home/vagrant/hermes-backup stores versioned zip archives made with `hermes backup`
+# (config, skills, sessions, data — excludes the codebase and PM tools, so a few MB).
+# Daily user timer + one run per provision; on a fresh box the newest archive is
+# restored with `hermes import` before the first backup. Archives contain .env/auth
+# material: the share is mounted 700/600. Same re-execution
+# pattern as hermes-user (SSH user is root, privileged: false does not drop to vagrant).
+config.vm.provision "shell", name: "hermes-backup", privileged: false, run: "always", inline: <<~SHELL
+  #!/usr/bin/env bash
+  set -euo pipefail
+  if [ "$(id -un)" != "vagrant" ]; then
+    if [ "$(id -u)" = 0 ]; then
+      script=$(mktemp /tmp/hermes-backup.XXXXXX)
+      cp "$0" "$script"
+      chown vagrant:vagrant "$script"
+      chmod 0700 "$script"
+      if su - vagrant -c "bash '$script'"; then
+        rc=0
+      else
+        rc=$?
+      fi
+      rm -f "$script"
+      exit "$rc"
+    fi
+    echo "hermes-backup: must run as the vagrant user, got $(id -un)" >&2
+    exit 1
+  fi
+  export HOME=/home/vagrant
+  export USER=vagrant
+  export LOGNAME=vagrant
+  export XDG_RUNTIME_DIR=/run/user/1000
+  export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus
+  export PATH=/home/vagrant/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/bin
+  mkdir -p /home/vagrant/.local/bin /home/vagrant/.config/systemd/user
+
+  # Fresh box: restore the newest archive from the host share before anything else.
+  if [ ! -f /home/vagrant/.hermes/config.yaml ]; then
+    archive=$(ls -1t /home/vagrant/hermes-backup/hermes-backup-*.zip 2>/dev/null | head -n 1 || true)
+    if [ -n "$archive" ]; then
+      hermes import "$archive" --force
+    fi
+  fi
+
+  # One script for both paths (provision and timer): archive on the native disk, copy to
+  # the host share, rotate (keep the 3 newest). No extension, it is an executable script.
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    '# Written by Vagrantfile.local (hermes-backup): consistent Hermes archive backup.' \
+    'set -euo pipefail' \
+    'export HOME=/home/vagrant' \
+    'export XDG_RUNTIME_DIR=/run/user/1000' \
+    'export PATH=/home/vagrant/.local/bin:/usr/local/bin:/usr/bin:/bin' \
+    'ts=$(date -u +%Y%m%dT%H%M%SZ)' \
+    'tmp="/var/tmp/hermes-backup-${ts}.zip"' \
+    'hermes backup -o "$tmp"' \
+    'cp -f "$tmp" "/home/vagrant/hermes-backup/hermes-backup-${ts}.zip"' \
+    'rm -f "$tmp"' \
+    'ls -1t /home/vagrant/hermes-backup/hermes-backup-*.zip 2>/dev/null | tail -n +4 | xargs -r rm -f' \
+    >/home/vagrant/.local/bin/hermes-backup-run
+  chmod 0755 /home/vagrant/.local/bin/hermes-backup-run
+
+  # A provision only runs on vagrant up: without a timer, a box left running for a week
+  # produces no archive at all. Persistent=true replays the missed run at next boot.
+  # 03:35: offset from the (currently disabled) OpenClaw timer at 03:30.
+  printf '%s\n' \
+    '[Unit]' \
+    'Description=Hermes archive backup' \
+    '[Service]' \
+    'Type=oneshot' \
+    'ExecStart=/home/vagrant/.local/bin/hermes-backup-run' \
+    >/home/vagrant/.config/systemd/user/hermes-backup.service
+  printf '%s\n' \
+    '[Unit]' \
+    'Description=Daily Hermes archive backup' \
+    '[Timer]' \
+    'OnCalendar=*-*-* 03:35:00' \
+    'Persistent=true' \
+    'Unit=hermes-backup.service' \
+    '[Install]' \
+    'WantedBy=timers.target' \
+    >/home/vagrant/.config/systemd/user/hermes-backup.timer
+  systemctl --user daemon-reload
+  systemctl --user enable --now hermes-backup.timer
+
+  hermes-backup-run
+SHELL
+
+# opencode -s ses_e17212278ffeQ9bG1IA6hHu40Y

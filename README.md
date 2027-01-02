@@ -6,7 +6,7 @@ Base box: `bento/ubuntu-26.04` (VirtualBox provider).
 
 VirtualBox VM name/hostname are auto-derived from the folder name and path, so multiple worktrees do not collide.
 
-For additional host project mounts, use an untracked `Vagrantfile.local` with explicit allowlisted paths.
+For additional host project mounts, use your own `Vagrantfile.local` with explicit allowlisted paths.
 
 ## Requirements
 
@@ -67,6 +67,70 @@ vagrant status
 ```
 
 If `vagrant up` fails early with provider compatibility errors, upgrade Vagrant first and retry.
+
+## Testing
+
+### Without a VM
+
+`check-vagrantfiles` is a syntax check: it runs on `ruby` and `bash` only, no Vagrant, no
+VirtualBox.
+
+```bash
+./check-vagrantfiles
+```
+
+It reports, for every `Vagrantfile*` in the folder:
+
+- `ruby` the file parses.
+- `shell` the body of every provisioner heredoc parses with `bash -n`, and so does every script
+  under `provision/` plus the host helpers.
+- `drift` `Vagrantfile.local` and `Vagrantfile.local.non-sudo` differ only on the allowlisted
+  lines (`DRIFT_ALLOWLIST`), so the two variants cannot diverge silently.
+- `privacy` no shared file (`README.md`, `provision/**`, the example) contains a personal host path.
+  `Vagrantfile.local` and its variant are the exception: they are the real machine configuration.
+
+The script does not evaluate the Vagrantfiles: only `vagrant up` shows whether the configuration
+works, and it needs VirtualBox, which GitHub hosted runners do not provide.
+
+### The real test, on the host
+
+`test-vagrant` boots a throwaway VM, checks what provisioning produced and destroys it. Run it on
+the host:
+
+```bash
+./test-vagrant                    # boot, assert, re-provision, destroy
+./test-vagrant --quick            # boot without provisioning: minutes instead of tens
+./test-vagrant --dirty            # test the tracked modifications, not just HEAD
+./test-vagrant --keep             # leave the VM for inspection
+./test-vagrant --sections=base,python
+```
+
+It cannot touch a running VM: the repository is checked out in its own git worktree
+(`~/workspace-ai/worktrees/<repo>-selftest`, override with `SELFTEST_WORKTREE`), so its `.vagrant`
+state, SSH key and VirtualBox registration are separate, and `Vagrantfile.local` comes from
+`Vagrantfile.local.example`, so no personal host folder is mounted. It refuses to start when the
+worktree path or a VM of that name already exists, and it cleans up from an exit trap, including on
+failure.
+
+`--dirty` snapshots the current modifications with `git stash create`, which writes objects without
+touching the worktree, the index or the stash list, and checks that snapshot out in the worktree. It
+covers tracked modifications only, which is what this test exercises: the personal
+`Vagrantfile.local` is deliberately not part of the test.
+
+The assertions are the cheap parts of provisioning: `python3`, `node`, `npm`, `git`, `/opt/provision`
+mounted, `/vagrant` not mounted, the clock synchronized, `vagrant`'s UID matching the host after the
+user mapping reboot, and a writable home. Then a second `vagrant provision` has to succeed, which is
+what catches the scripts that only work once.
+
+### Pre-commit hook
+
+```bash
+prek install --install-hooks
+```
+
+`.pre-commit-config.yaml` runs the check on every commit, before you wait for CI. `Vagrantfile.local`
+and `Vagrantfile.local.non-sudo` are tracked, so the CI runs the same checks on them, including the
+drift rule between the two.
 
 ## Provisioning profile
 
@@ -209,7 +273,8 @@ cd ../openbox-sandbox-web && git fetch origin && git rebase origin/master
 
 ## Additional project mounts (recommended pattern)
 
-Keep personal mounts in `Vagrantfile.local` (not tracked by git).
+Keep your mounts in `Vagrantfile.local`. This repository tracks the author's, which is what the CI
+checks; start from the example for your own machine.
 
 ```bash
 cp Vagrantfile.local.example Vagrantfile.local

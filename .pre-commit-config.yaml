@@ -1,0 +1,13 @@
+---
+# Local checks only: this repository installs nothing, its runtime is the host. The validation
+# itself lives in check-vagrantfiles, which knows both the tracked files and the untracked
+# personal ones.
+repos:
+  - repo: local
+    hooks:
+      - id: check-vagrantfiles
+        name: Check the Vagrantfiles
+        entry: ./check-vagrantfiles
+        language: system
+        pass_filenames: false
+        always_run: true
