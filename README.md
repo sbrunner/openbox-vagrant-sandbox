@@ -99,7 +99,7 @@ the host:
 ```bash
 ./test-vagrant                    # boot, assert, re-provision, destroy
 ./test-vagrant --quick            # boot without provisioning: minutes instead of tens
-./test-vagrant --dirty            # test the working tree instead of HEAD
+./test-vagrant --dirty            # test the tracked modifications, not just HEAD
 ./test-vagrant --keep             # leave the VM for inspection
 ./test-vagrant --sections=base,python
 ```
@@ -110,6 +110,11 @@ state, SSH key and VirtualBox registration are separate, and `Vagrantfile.local`
 `Vagrantfile.local.example`, so no personal host folder is mounted. It refuses to start when the
 worktree path or a VM of that name already exists, and it cleans up from an exit trap, including on
 failure.
+
+`--dirty` snapshots the current modifications with `git stash create`, which writes objects without
+touching the worktree, the index or the stash list, and checks that snapshot out in the worktree. It
+covers tracked modifications only, which is what this test exercises: the personal
+`Vagrantfile.local` is deliberately not part of the test.
 
 The assertions are the cheap parts of provisioning: `python3`, `node`, `npm`, `git`, `/opt/provision`
 mounted, `/vagrant` not mounted, the clock synchronized, `vagrant`'s UID matching the host after the

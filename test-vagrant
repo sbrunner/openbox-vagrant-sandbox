@@ -68,8 +68,11 @@ fi
 
 ref="HEAD"
 if [[ $dirty -eq 1 ]]; then
-  # Stash objects are not part of the stash list: the working tree is snapshotted without being
-  # touched, and the garbage collector drops the commit afterwards.
+  # git stash create only writes objects: the worktree, the index and the stash list stay as they
+  # are. An empty result means nothing is modified, so HEAD is the working tree; a failure (a
+  # conflicted index) stops here with git's own message.
+  # Deliberately without -u: it would sweep .vagrant/, gigabytes of VM state and the box private
+  # key, into the object store, and this test mounts nothing of the host in the first place.
   ref="$(git -C "$repo" stash create)"
   ref="${ref:-HEAD}"
 fi
